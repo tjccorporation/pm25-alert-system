@@ -3,7 +3,6 @@ import { prisma } from '../../../../lib/prisma';
 
 export async function GET(request: Request) {
   try {
-    // ✨ [เพิ่มใหม่] เช็คว่า URL มีพารามิเตอร์ ?notify=true ต่อท้ายหรือไม่
     const { searchParams } = new URL(request.url);
     const isManualNotify = searchParams.get('notify') === 'true';
 
@@ -20,74 +19,78 @@ export async function GET(request: Request) {
       { cache: 'no-store' }
     );
     const result = await res.json();
-
-    if (result.status !== "success") {
-      throw new Error("Failed to fetch data from IQAir");
-    }
+    if (result.status !== "success") throw new Error("Failed to fetch IQAir");
 
     const aqi = result.data.current.pollution.aqius;
     const pm25Value = result.data.current.pollution.pr || 0;
     const stationName = "ยโสธร";
 
-    // 2. ประมวลผลระดับสีและคำแนะนำ
-    let aqiColor = "";
-    let aqiStatus = "";
-    let recommendation = "";
+    // 2. ประมวลผลระดับสี (ตามเกณฑ์ AQI)
+    const getAqiInfo = (val: number) => {
+      if (val <= 50) return { color: "🟢 สีเขียว", status: "ดี", advice: "ทำกิจกรรมกลางแจ้งได้ปกติ" };
+      if (val <= 100) return { color: "🟡 สีเหลือง", status: "ปานกลาง", advice: "กลุ่มเสี่ยงควรระวัง" };
+      if (val <= 200) return { color: "🟠 สีส้ม", status: "เริ่มมีผลกระทบ", advice: "ควรสวมหน้ากากอนามัย" };
+      return { color: "🔴 สีแดง", status: "มีผลกระทบมาก", advice: "งดกิจกรรมกลางแจ้ง" };
+    };
+    const info = getAqiInfo(aqi);
 
-    if (aqi <= 25) {
-      aqiColor = "🔵 สีฟ้า"; aqiStatus = "คุณภาพอากาศดีมาก"; recommendation = "ทำกิจกรรมกลางแจ้งได้ตามปกติ";
-    } else if (aqi <= 50) {
-      aqiColor = "🟢 สีเขียว"; aqiStatus = "คุณภาพอากาศดี"; recommendation = "ทำกิจกรรมกลางแจ้งได้ตามปกติ";
-    } else if (aqi <= 100) {
-      aqiColor = "🟡 สีเหลือง"; aqiStatus = "ปานกลาง"; recommendation = "กลุ่มเสี่ยงควรลดกิจกรรมกลางแจ้ง";
-    } else if (aqi <= 200) {
-      aqiColor = "🟠 สีส้ม"; aqiStatus = "เริ่มมีผลกระทบ"; recommendation = "ลดกิจกรรมกลางแจ้ง หรือสวมหน้ากากอนามัย";
-    } else {
-      aqiColor = "🔴 สีแดง"; aqiStatus = "มีผลกระทบอย่างมาก"; recommendation = "งดกิจกรรมกลางแจ้ง และสวมหน้ากาก N95";
-    }
+    // 3. บันทึกข้อมูลลง Database (ทำทุกชั่วโมงเพื่อเอากราฟ)
+    // เราจะบันทึก Log ปกติ (isSummary: false) ทุกชั่วโมง
+    await prisma.pm25Log.create({
+      data: {
+        stationId: "YASO_01",
+        stationName: stationName,
+        pm25Value: pm25Value,
+        aqiValue: aqi,
+        isSummary: false,
+        recordedAt: new Date(),
+      },
+    });
 
-    // 3. บันทึกสถิติลง Database (บันทึกเพื่อเอากราฟเฉยๆ)
-    const latestLog = await prisma.pm25Log.findFirst({
-      orderBy: { recordedAt: 'desc' },
-    }) as any;
+    // 4. Logic การแจ้งเตือน (เงื่อนไข: วันละครั้ง และ AQI > 95)
+    let shouldNotify = false;
 
-    if (!latestLog || latestLog.aqiValue !== aqi) {
-      await prisma.pm25Log.create({
-        data: {
-          stationId: "YASO-01",
-          stationName: stationName,
-          pm25Value: pm25Value,
-          aqiValue: aqi,
-          isSummary: false,
-          recordedAt: new Date(),
-        },
-      });
-      console.log(`[Database] บันทึกค่าใหม่: ${aqi} (เพื่อแสดงในกราฟ)`);
-    }
-
-    let notifiedUsersCount = 0;
-
-    // 4. ส่ง LINE เฉพาะตอนที่กดปุ่ม Manual จากหน้าเว็บเท่านั้น
     if (isManualNotify) {
+      shouldNotify = true; // ถ้ากดมือถือจากหน้าเว็บ ให้ส่งทันที
+    } else if (aqi > 95) {
+      // ตรวจสอบว่าวันนี้มีการแจ้งเตือน (isSummary: true) ไปแล้วหรือยัง
+      const startOfDay = new Date();
+      startOfDay.setHours(0, 0, 0, 0);
+
+      const alreadyNotified = await prisma.pm25Log.findFirst({
+        where: {
+          isSummary: true,
+          recordedAt: { gte: startOfDay }
+        }
+      });
+
+      if (!alreadyNotified) {
+        shouldNotify = true;
+        // บันทึกไว้ว่าวันนี้แจ้งเตือนไปแล้ว (สร้าง Log พิเศษที่มี isSummary: true)
+        await prisma.pm25Log.create({
+          data: {
+            stationId: "YASO_01",
+            stationName: stationName,
+            pm25Value: pm25Value,
+            aqiValue: aqi,
+            isSummary: true, 
+            recordedAt: new Date(),
+          },
+        });
+      }
+    }
+
+    // 5. ส่ง LINE Notification
+    let notifiedCount = 0;
+    if (shouldNotify) {
       const users = await prisma.lineUser.findMany({ where: { isActive: true } });
       const userIds = users.map((u: any) => u.lineUserId);
 
       if (userIds.length > 0) {
-        const now = new Date();
-        const dateStr = now.toLocaleDateString('th-TH', { year: 'numeric', month: 'long', day: 'numeric' });
-        const timeStr = now.toLocaleTimeString('th-TH', { hour: '2-digit', minute: '2-digit' });
+        const timeStr = new Date().toLocaleTimeString('th-TH', { hour: '2-digit', minute: '2-digit' });
+        const messageText = `⚠️ แจ้งเตือนฝุ่นเกินมาตรฐาน!\n📌 พื้นที่: ${stationName}\n⏰ เวลา: ${timeStr} น.\n\n📊 AQI: ${aqi}\n🚥 ระดับ: ${info.color}\n🏥 คำแนะนำ: ${info.advice}\n\n*ระบบจะแจ้งเตือนอัตโนมัติเพียงวันละ 1 ครั้งเมื่อค่าฝุ่นเกิน 95 เท่านั้น`;
 
-        const messageText = `📢 แจ้งเตือนคุณภาพอากาศ (AQI)
-📌 พื้นที่: จังหวัด${stationName}
-⏰ เวลา: ${dateStr} | ${timeStr} น.
-
-📊 ดัชนีคุณภาพอากาศ: ${aqi}
-🚥 ระดับ: ${aqiColor} (${aqiStatus})
-
-🏥 ข้อแนะนำ:
-${recommendation}`;
-
-        const lineRes = await fetch('https://api.line.me/v2/bot/message/multicast', {
+        await fetch('https://api.line.me/v2/bot/message/multicast', {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
@@ -98,17 +101,11 @@ ${recommendation}`;
             messages: [{ type: 'text', text: messageText }],
           }),
         });
-
-        if (lineRes.ok) {
-          notifiedUsersCount = userIds.length;
-        }
+        notifiedCount = userIds.length;
       }
     }
 
-    return NextResponse.json({
-      success: true,
-      data: { aqi, status: aqiStatus, notifiedUsers: notifiedUsersCount }
-    });
+    return NextResponse.json({ success: true, aqi, notified: shouldNotify });
 
   } catch (error: any) {
     return NextResponse.json({ success: false, error: error.message }, { status: 500 });

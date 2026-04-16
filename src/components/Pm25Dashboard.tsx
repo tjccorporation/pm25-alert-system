@@ -3,19 +3,14 @@
 import { useState, useEffect } from 'react';
 import { BarChart, Bar, XAxis, YAxis, Tooltip, ResponsiveContainer, Cell, CartesianGrid } from 'recharts';
 
-type AqiData = {
-  label: string;
-  aqi: number;
-  dateObj?: any;
-};
+type AqiData = { label: string; aqi: number; dateObj?: any; };
 
-// สีมาตรฐานดัชนีคุณภาพอากาศประเทศไทย (TH AQI)
 const getAqiColor = (aqi: number) => {
-  if (aqi <= 25) return "#2563eb"; 
-  if (aqi <= 50) return "#16a34a"; 
-  if (aqi <= 100) return "#eab308"; 
-  if (aqi <= 200) return "#f97316"; 
-  return "#dc2626"; 
+  if (aqi <= 25) return "#2563eb";
+  if (aqi <= 50) return "#16a34a";
+  if (aqi <= 100) return "#eab308";
+  if (aqi <= 200) return "#f97316";
+  return "#dc2626";
 };
 
 const getAqiText = (aqi: number) => {
@@ -26,12 +21,32 @@ const getAqiText = (aqi: number) => {
   return "มีผลกระทบต่อสุขภาพ";
 };
 
-// ✨ [เพิ่มใหม่] ฟังก์ชันคำแนะนำด้านสุขภาพแบบทางการ
 const getHealthAdvice = (aqi: number) => {
-  if (aqi <= 50) return "ประชาชนทุกคนสามารถทำกิจกรรมกลางแจ้งและการท่องเที่ยวได้ตามปกติ";
-  if (aqi <= 100) return "ประชาชนทั่วไปสามารถทำกิจกรรมกลางแจ้งได้ / กลุ่มเสี่ยง (เด็ก คนชรา ผู้ป่วยโรคทางเดินหายใจ) ควรลดระยะเวลาทำกิจกรรมกลางแจ้ง";
-  if (aqi <= 200) return "ประชาชนควรลดระยะเวลาการทำกิจกรรมกลางแจ้ง หรือใช้อุปกรณ์ป้องกันตนเอง (สวมหน้ากากอนามัย) หากมีความจำเป็น";
-  return "ทุกคนควรงดกิจกรรมกลางแจ้งทุกชนิด หลีกเลี่ยงพื้นที่ที่มีมลพิษสูง และสวมหน้ากาก N95 ตลอดเวลาเมื่ออยู่นอกอาคาร";
+  if (aqi <= 50) return "ประชาชนทุกคนสามารถทำกิจกรรมกลางแจ้งได้ตามปกติ";
+  if (aqi <= 100) return "กลุ่มเสี่ยง (เด็ก ผู้สูงอายุ ผู้ป่วยโรคทางเดินหายใจ) ควรลดระยะเวลาทำกิจกรรมกลางแจ้ง";
+  if (aqi <= 200) return "ประชาชนควรลดการทำกิจกรรมกลางแจ้ง และสวมหน้ากากอนามัยหากจำเป็น";
+  return "ทุกคนควรงดกิจกรรมกลางแจ้ง หลีกเลี่ยงพื้นที่มลพิษ และสวมหน้ากาก N95 ตลอดเวลา";
+};
+
+const getAlertStyle = (aqi: number) => {
+  if (aqi <= 100) return {
+    wrap: "bg-blue-50 border-blue-200",
+    icon: "bg-[#0d2b5e] text-white",
+    title: "text-[#0d2b5e]",
+    text: "text-blue-800",
+  };
+  if (aqi <= 200) return {
+    wrap: "bg-amber-50 border-amber-200",
+    icon: "bg-amber-700 text-white",
+    title: "text-amber-900",
+    text: "text-amber-800",
+  };
+  return {
+    wrap: "bg-red-50 border-red-200",
+    icon: "bg-red-700 text-white",
+    title: "text-red-900",
+    text: "text-red-800",
+  };
 };
 
 export default function Pm25Dashboard() {
@@ -39,180 +54,219 @@ export default function Pm25Dashboard() {
   const [chartData, setChartData] = useState<AqiData[]>([]);
   const [summary, setSummary] = useState({ latest: 0, average: 0 });
   const [isLoading, setIsLoading] = useState(true);
-  
-  const [dbData, setDbData] = useState<{ daily: AqiData[], monthly: AqiData[], yearly: AqiData[] }>({ 
-    daily: [], monthly: [], yearly: [] 
+  const [dbData, setDbData] = useState<{ daily: AqiData[], monthly: AqiData[], yearly: AqiData[] }>({
+    daily: [], monthly: [], yearly: []
   });
 
   useEffect(() => {
-    const fetchStatsData = async () => {
-      try {
-        const res = await fetch('/api/stats');
-        const result = await res.json();
-        if (result.success) {
-          setDbData(result.data);
-        }
-      } catch (error) {
-        console.error("Error fetching PM2.5 stats:", error);
-      } finally {
-        setIsLoading(false);
-      }
-    };
-    fetchStatsData();
+    fetch('/api/stats')
+      .then(r => r.json())
+      .then(result => { if (result.success) setDbData(result.data); })
+      .catch(console.error)
+      .finally(() => setIsLoading(false));
   }, []);
 
   useEffect(() => {
     if (isLoading) return;
-    const selectedData: AqiData[] = dbData[view] || [];
-    setChartData(selectedData);
-
-    if (selectedData.length > 0) {
-      const latestAqi = selectedData[selectedData.length - 1].aqi;
-      const avgAqi = Math.round(selectedData.reduce((sum, item) => sum + item.aqi, 0) / selectedData.length);
-      setSummary({ latest: latestAqi, average: avgAqi });
-    } else {
-      setSummary({ latest: 0, average: 0 });
+    const data = dbData[view] || [];
+    setChartData(data);
+    if (data.length > 0) {
+      setSummary({
+        latest: data[data.length - 1].aqi,
+        average: Math.round(data.reduce((s, d) => s + d.aqi, 0) / data.length),
+      });
     }
   }, [view, dbData, isLoading]);
 
+  const alert = getAlertStyle(summary.latest);
+
   const CustomTooltip = ({ active, payload, label }: any) => {
-    if (active && payload && payload.length) {
-      const aqiValue = payload[0].value;
+    if (active && payload?.length) {
+      const v = payload[0].value;
       return (
-        <div className="bg-white p-4 rounded shadow-md border border-gray-200">
-          <p className="text-gray-600 font-semibold mb-2 border-b pb-1">{label}</p>
-          <div className="flex items-center gap-3">
-            <div className="w-4 h-4 rounded-sm" style={{ backgroundColor: getAqiColor(aqiValue) }}></div>
-            <p className="text-2xl font-bold" style={{ color: getAqiColor(aqiValue) }}>{aqiValue}</p>
-          </div>
-          <p className="text-sm mt-2 text-gray-700 font-medium">{getAqiText(aqiValue)}</p>
+        <div className="bg-white border border-gray-200 rounded-lg shadow-lg p-3">
+          <p className="text-gray-500 text-xs font-semibold mb-1">{label}</p>
+          <p className="text-2xl font-black" style={{ color: getAqiColor(v) }}>{v}</p>
+          <p className="text-xs font-semibold mt-1" style={{ color: getAqiColor(v) }}>{getAqiText(v)}</p>
         </div>
       );
     }
     return null;
   };
 
-  if (isLoading) {
-    return (
-      <div className="bg-white p-8 rounded-lg shadow-sm border border-gray-200 mt-8 flex flex-col items-center justify-center h-[400px]">
-        <div className="w-8 h-8 border-4 border-blue-800 border-t-transparent rounded-full animate-spin mb-4"></div>
-        <p className="text-gray-600 font-medium">ระบบกำลังประมวลผลข้อมูลสถิติ...</p>
-      </div>
-    );
-  }
+  if (isLoading) return (
+    <div className="flex flex-col items-center justify-center h-64 bg-white rounded-2xl border border-gray-200 mt-6">
+      <div className="w-8 h-8 border-4 border-[#0d2b5e] border-t-transparent rounded-full animate-spin mb-3" />
+      <p className="text-gray-500 text-sm">กำลังโหลดข้อมูล...</p>
+    </div>
+  );
 
-  // ✨ [เพิ่มใหม่] ฟังก์ชันกดปรินต์หน้านี้
-  const handlePrint = () => {
-    window.print();
-  };
+  const tabViews = [
+    { key: 'daily' as const, label: 'รายชั่วโมง (24 ชม.)' },
+    { key: 'monthly' as const, label: 'รายวัน (เดือนนี้)' },
+    { key: 'yearly' as const, label: 'รายเดือน (ปีนี้)' },
+  ];
 
   return (
-    <div className="bg-white rounded-lg shadow-md border border-gray-200 mt-8 overflow-hidden" id="official-dashboard">
-      
-      {/* Header */}
-      <div className="bg-blue-900 px-6 py-4 flex items-center justify-between">
-        <div className="flex items-center gap-4">
-          <div className="w-12 h-12 bg-white rounded-full flex items-center justify-center text-blue-900 font-bold text-xs border-2 border-yellow-500 shadow-sm">
-            โลโก้
+    <div className="rounded-2xl overflow-hidden border border-gray-200 shadow-sm mt-6 bg-white">
+
+      {/* HEADER */}
+      <div className="bg-[#0d2b5e]">
+        <div className="flex items-center justify-between px-6 py-4">
+          <div className="flex items-center gap-4">
+            {/* Seal */}
+            <div className="w-13 h-13 rounded-full bg-white border-2 border-[#c8a84b] flex items-center justify-center flex-shrink-0 w-12 h-12">
+              <span className="text-[#0d2b5e] font-black text-lg">ยส</span>
+            </div>
+            <div>
+              <h2 className="text-white font-bold text-base leading-tight">ระบบติดตามคุณภาพอากาศ PM2.5</h2>
+              <p className="text-blue-300 text-xs mt-0.5">
+                สำนักงานสิ่งแวดล้อมและควบคุมมลพิษที่ 12 &nbsp;|&nbsp; จังหวัดยโสธร
+              </p>
+            </div>
           </div>
-          <div>
-            <h2 className="text-xl font-bold text-white">รายงานสถิติสถานการณ์และคุณภาพอากาศ (AQI)</h2>
-            <p className="text-blue-200 text-sm mt-1">ศูนย์เฝ้าระวังคุณภาพอากาศและมลพิษ</p>
-          </div>
+          <button
+            onClick={() => window.print()}
+            className="hidden md:flex items-center gap-2 bg-transparent border border-[#c8a84b] text-[#c8a84b] px-3 py-2 rounded-lg text-xs font-semibold hover:bg-[#c8a84b]/10 transition-colors print:hidden"
+          >
+            พิมพ์รายงาน
+          </button>
         </div>
-        
-        {/* ✨ [เพิ่มใหม่] ปุ่ม Print สำหรับเจ้าหน้าที่ (ซ่อนตอนกดพิมพ์จริง) */}
-        <button onClick={handlePrint} className="hidden md:flex items-center gap-2 bg-blue-800 hover:bg-blue-700 text-white px-4 py-2 rounded text-sm transition-colors border border-blue-700 print:hidden">
-          <svg xmlns="http://www.w3.org/2000/svg" className="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-            <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M17 17h2a2 2 0 002-2v-4a2 2 0 00-2-2H5a2 2 0 00-2 2v4a2 2 0 002 2h2m2 4h6a2 2 0 002-2v-4a2 2 0 00-2-2H9a2 2 0 00-2 2v4a2 2 0 002 2zm8-12V5a2 2 0 00-2-2H9a2 2 0 00-2 2v4h10z" />
-          </svg>
-          พิมพ์รายงาน
-        </button>
+
+        {/* Status bar */}
+        <div className="flex items-center justify-between px-6 py-2 bg-white/5 border-t border-white/10">
+          <div className="flex items-center gap-2">
+            <span className="w-2 h-2 rounded-full bg-green-400 animate-pulse" />
+            <span className="text-blue-200 text-xs">Real-time monitoring — อัปเดตทุก 1 ชั่วโมง</span>
+          </div>
+          <span className="text-blue-400 text-xs">{new Date().toLocaleString('th-TH')}</span>
+        </div>
       </div>
 
-      <div className="p-6">
-        <div className="flex flex-col md:flex-row justify-between items-start md:items-center mb-6 gap-4 border-b pb-4 print:hidden">
-          <p className="text-gray-600 font-medium text-sm">เลือกช่วงเวลาที่ต้องการแสดงผล</p>
-          <div className="flex border border-gray-300 rounded overflow-hidden w-full md:w-auto">
-            <button onClick={() => setView('daily')} className={`flex-1 md:flex-none px-6 py-2 text-sm font-semibold transition-all ${view === 'daily' ? 'bg-blue-800 text-white' : 'bg-gray-50 text-gray-600 hover:bg-gray-100'}`}>ข้อมูลรายวัน</button>
-            <button onClick={() => setView('monthly')} className={`flex-1 md:flex-none px-6 py-2 text-sm font-semibold transition-all border-l border-gray-300 ${view === 'monthly' ? 'bg-blue-800 text-white' : 'bg-gray-50 text-gray-600 hover:bg-gray-100'}`}>ข้อมูลรายเดือน</button>
-            <button onClick={() => setView('yearly')} className={`flex-1 md:flex-none px-6 py-2 text-sm font-semibold transition-all border-l border-gray-300 ${view === 'yearly' ? 'bg-blue-800 text-white' : 'bg-gray-50 text-gray-600 hover:bg-gray-100'}`}>ข้อมูลรายปี</button>
+      <div className="p-5">
+
+        {/* TABS */}
+        <div className="flex gap-1 bg-gray-100 p-1 rounded-xl mb-5 print:hidden">
+          {tabViews.map(t => (
+            <button
+              key={t.key}
+              onClick={() => setView(t.key)}
+              className={`flex-1 px-3 py-2 text-xs font-semibold rounded-lg transition-all ${
+                view === t.key
+                  ? 'bg-white text-[#0d2b5e] shadow-sm'
+                  : 'text-gray-500 hover:text-gray-700'
+              }`}
+            >
+              {t.label}
+            </button>
+          ))}
+        </div>
+
+        {/* STAT CARDS */}
+        <div className="grid grid-cols-2 gap-3 mb-4">
+          {/* Latest */}
+          <div className="bg-white border border-gray-200 rounded-xl p-4 border-l-4 border-l-[#0d2b5e]">
+            <p className="text-gray-400 text-[9px] font-bold uppercase tracking-widest mb-2">ค่าล่าสุด · Latest AQI</p>
+            <p className="text-5xl font-black leading-none mb-2" style={{ color: getAqiColor(summary.latest) }}>
+              {summary.latest}
+            </p>
+            <span
+              className="text-[10px] font-semibold px-2 py-0.5 rounded text-white"
+              style={{ background: getAqiColor(summary.latest) }}
+            >
+              {getAqiText(summary.latest)}
+            </span>
+            <p className="text-gray-400 text-[9px] mt-2">ดัชนีคุณภาพอากาศ (AQI)</p>
+          </div>
+
+          {/* Average */}
+          <div className="bg-white border border-gray-200 rounded-xl p-4 border-l-4 border-l-[#c8a84b]">
+            <p className="text-gray-400 text-[9px] font-bold uppercase tracking-widest mb-2">ค่าเฉลี่ย · Period Avg.</p>
+            <p className="text-5xl font-black leading-none mb-2" style={{ color: getAqiColor(summary.average) }}>
+              {summary.average}
+            </p>
+            <span
+              className="text-[10px] font-semibold px-2 py-0.5 rounded text-white"
+              style={{ background: getAqiColor(summary.average) }}
+            >
+              {getAqiText(summary.average)}
+            </span>
+            <p className="text-gray-400 text-[9px] mt-2">เฉลี่ยตามช่วงเวลาที่เลือก</p>
           </div>
         </div>
 
-        {/* กล่องสรุป */}
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-4 mb-6">
-          <div className="bg-white rounded border border-gray-200 p-5 shadow-sm border-l-4 border-l-blue-800">
-            <p className="text-gray-500 text-xs font-bold tracking-wide uppercase mb-1">สถานการณ์ล่าสุด ({view === 'daily' ? 'ข้อมูลรายวัน' : view === 'monthly' ? 'ข้อมูลรายเดือน' : 'ข้อมูลรายปี'})</p>
-            <div className="flex items-end justify-between mt-2">
-              <span className="text-4xl font-bold" style={{ color: getAqiColor(summary.latest) }}>{summary.latest}</span>
-              <span className="text-sm font-medium px-3 py-1 rounded-sm text-white" style={{ backgroundColor: getAqiColor(summary.latest) }}>
-                {getAqiText(summary.latest)}
-              </span>
-            </div>
-          </div>
-          
-          <div className="bg-white rounded border border-gray-200 p-5 shadow-sm border-l-4 border-l-gray-400">
-            <p className="text-gray-500 text-xs font-bold tracking-wide uppercase mb-1">ค่าเฉลี่ยสะสม (Average)</p>
-            <div className="flex items-end justify-between mt-2">
-              <span className="text-4xl font-bold" style={{ color: getAqiColor(summary.average) }}>{summary.average}</span>
-              <span className="text-sm font-medium px-3 py-1 rounded-sm text-white" style={{ backgroundColor: getAqiColor(summary.average) }}>
-                {getAqiText(summary.average)}
-              </span>
-            </div>
-          </div>
-        </div>
-
-        {/* ✨ [เพิ่มใหม่] กล่องข้อแนะนำด้านสุขภาพ */}
-        <div className="mb-8 bg-gray-50 rounded border border-gray-200 p-4 flex gap-4 items-start">
-          <div className="mt-1">
-            <svg xmlns="http://www.w3.org/2000/svg" className="h-6 w-6 text-blue-800" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+        {/* ALERT */}
+        <div className={`flex gap-3 items-start p-3.5 rounded-xl border mb-4 ${alert.wrap}`}>
+          <div className={`w-8 h-8 rounded-lg flex items-center justify-center flex-shrink-0 ${alert.icon}`}>
+            <svg className="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor">
               <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M13 16h-1v-4h-1m1-4h.01M21 12a9 9 0 11-18 0 9 9 0 0118 0z" />
             </svg>
           </div>
           <div>
-            <h3 className="font-bold text-gray-800 text-sm">ข้อแนะนำการปฏิบัติตน (สำหรับสถานการณ์ล่าสุด)</h3>
-            <p className="text-gray-600 text-sm mt-1 leading-relaxed">
-              {getHealthAdvice(summary.latest)}
+            <p className={`text-xs font-bold mb-0.5 ${alert.title}`}>ข้อแนะนำด้านสุขภาพ</p>
+            <p className={`text-xs leading-relaxed ${alert.text}`}>{getHealthAdvice(summary.latest)}</p>
+          </div>
+        </div>
+
+        {/* CHART */}
+        <div className="bg-gray-50 border border-gray-100 rounded-xl p-4 mb-4">
+          <div className="flex justify-between items-center mb-3">
+            <p className="text-xs font-bold text-gray-700 uppercase tracking-wide">
+              {view === 'daily' ? 'ข้อมูลรายชั่วโมง' : view === 'monthly' ? 'ข้อมูลรายวัน' : 'ข้อมูลรายเดือน'}
             </p>
+            <p className="text-[10px] text-gray-400">หน่วย: AQI</p>
+          </div>
+          <div className="h-56">
+            <ResponsiveContainer width="100%" height="100%">
+              <BarChart data={chartData} margin={{ top: 10, right: 4, left: -28, bottom: 16 }}>
+                <CartesianGrid strokeDasharray="3 3" stroke="#e5e7eb" vertical={false} />
+                <XAxis
+                  dataKey="label"
+                  stroke="#9ca3af"
+                  fontSize={9}
+                  tickLine={false}
+                  axisLine={false}
+                  interval={view === 'daily' ? 1 : 0}
+                  angle={view === 'daily' ? -45 : 0}
+                  textAnchor={view === 'daily' ? 'end' : 'middle'}
+                />
+                <YAxis stroke="#9ca3af" fontSize={9} tickLine={false} axisLine={false} />
+                <Tooltip content={<CustomTooltip />} cursor={{ fill: 'rgba(0,0,0,0.03)' }} />
+                <Bar dataKey="aqi" radius={[4, 4, 0, 0]} maxBarSize={view === 'daily' ? 28 : 48}>
+                  {chartData.map((entry, i) => (
+                    <Cell key={i} fill={getAqiColor(entry.aqi)} fillOpacity={0.9} />
+                  ))}
+                </Bar>
+              </BarChart>
+            </ResponsiveContainer>
           </div>
         </div>
 
-        {/* กราฟสถิติ */}
-        <div className="h-[350px] w-full border border-gray-200 p-4 rounded bg-gray-50">
-          <ResponsiveContainer width="100%" height="100%">
-            <BarChart data={chartData} margin={{ top: 20, right: 10, left: -20, bottom: 0 }}>
-              <CartesianGrid strokeDasharray="3 3" stroke="#e5e7eb" vertical={false} />
-              <XAxis dataKey="label" stroke="#6b7280" fontSize={12} tickLine={false} axisLine={true} dy={10} />
-              <YAxis stroke="#6b7280" fontSize={12} tickLine={false} axisLine={true} />
-              <Tooltip content={<CustomTooltip />} cursor={{ fill: 'rgba(0,0,0,0.05)' }} />
-              <Bar dataKey="aqi" radius={[2, 2, 0, 0]} maxBarSize={60}>
-                {chartData.map((entry, index) => (
-                  <Cell key={`cell-${index}`} fill={getAqiColor(entry.aqi)} />
-                ))}
-              </Bar>
-            </BarChart>
-          </ResponsiveContainer>
+        {/* LEGEND */}
+        <div className="flex flex-wrap gap-x-4 gap-y-2">
+          {[
+            { color: "#2563eb", range: "0–25", label: "ดีมาก" },
+            { color: "#16a34a", range: "26–50", label: "ดี" },
+            { color: "#eab308", range: "51–100", label: "ปานกลาง" },
+            { color: "#f97316", range: "101–200", label: "เริ่มมีผลกระทบ" },
+            { color: "#dc2626", range: "201+", label: "อันตราย" },
+          ].map((item, i) => (
+            <div key={i} className="flex items-center gap-1.5">
+              <div className="w-2 h-2 rounded-full" style={{ background: item.color }} />
+              <span className="text-[10px] text-gray-500 font-medium">{item.range} {item.label}</span>
+            </div>
+          ))}
         </div>
-
-        {/* ✨ [เพิ่มใหม่] แถบอธิบายระดับสี (Legend) ไว้ใต้กราฟ */}
-        <div className="mt-6 border border-gray-200 rounded p-4">
-          <p className="text-xs font-bold text-gray-500 mb-3 uppercase tracking-wide">เกณฑ์มาตรฐานคุณภาพอากาศ (AQI)</p>
-          <div className="grid grid-cols-2 md:grid-cols-5 gap-2">
-            <div className="flex items-center gap-2"><div className="w-3 h-3 rounded-full bg-[#2563eb]"></div><span className="text-xs text-gray-600">0-25 ดีมาก</span></div>
-            <div className="flex items-center gap-2"><div className="w-3 h-3 rounded-full bg-[#16a34a]"></div><span className="text-xs text-gray-600">26-50 ดี</span></div>
-            <div className="flex items-center gap-2"><div className="w-3 h-3 rounded-full bg-[#eab308]"></div><span className="text-xs text-gray-600">51-100 ปานกลาง</span></div>
-            <div className="flex items-center gap-2"><div className="w-3 h-3 rounded-full bg-[#f97316]"></div><span className="text-xs text-gray-600">101-200 เริ่มมีผลกระทบ</span></div>
-            <div className="flex items-center gap-2"><div className="w-3 h-3 rounded-full bg-[#dc2626]"></div><span className="text-xs text-gray-600">201+ อันตราย</span></div>
-          </div>
-        </div>
-
       </div>
-      
-      {/* Footer */}
-      <div className="bg-gray-100 px-6 py-3 border-t border-gray-200 text-xs text-gray-500 flex justify-between items-center">
-        <p>ข้อมูลอ้างอิงเกณฑ์มาตรฐานของกรมควบคุมมลพิษ</p>
-        <p>สร้างรายงานเมื่อ: {new Date().toLocaleString('th-TH')}</p>
+
+      {/* FOOTER */}
+      <div className="bg-gray-50 border-t border-gray-100 px-6 py-3 flex justify-between items-center">
+        <p className="text-[9px] text-gray-400 font-semibold uppercase tracking-wider">
+          © 2569 ระบบตรวจวัดคุณภาพอากาศ จังหวัดยโสธร
+        </p>
+        <p className="text-[9px] text-gray-400 font-semibold uppercase tracking-wider">
+          UPDATED: {new Date().toLocaleString('th-TH')}
+        </p>
       </div>
     </div>
   );
