@@ -1,9 +1,11 @@
 generator client {
   provider = "prisma-client-js"
 }
+
 datasource db {
-  provider = "postgresql"
-  url      = env("DATABASE_URL")  // ใส่กลับมาได้เลยครับใน v6
+  provider  = "postgresql"
+  url       = env("DATABASE_URL")
+  directUrl = env("DIRECT_URL") // เพิ่มตรงนี้เพื่อให้ Prisma คุยกับ Supabase ได้เสถียรขึ้น
 }
 
 model LineUser {
@@ -19,11 +21,14 @@ model LineUser {
 
 model Pm25Log {
   id          Int      @id @default(autoincrement())
-  stationId   String
-  stationName String
-  pm25Value   Float
+  stationId   String   @default("YASO_01") // ใส่ค่า Default ไว้กัน Error
+  stationName String   @default("Yasothon City")
+  pm25Value   Float    @default(0)
   aqiValue    Int?
   recordedAt  DateTime @default(now())
+  
+  // เพิ่ม Field นี้เพื่อแยกข้อมูล "รายนาที" กับ "สรุปรายวัน"
+  isSummary   Boolean  @default(false) 
 
   @@map("pm25_logs")
 }
