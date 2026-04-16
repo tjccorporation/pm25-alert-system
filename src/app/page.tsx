@@ -16,7 +16,7 @@ export default function Home() {
   const handleManualBroadcast = async () => {
     setIsSending(true);
     try {
-      const res = await fetch('/api/cron/notify');
+      const res = await fetch('/api/cron/notify?notify=true');
       const data = await res.json();
       if (data.success) {
         alert(`✅ ส่งแจ้งเตือนสำเร็จ! เข้าถึงผู้ใช้ ${data.count} คน`);

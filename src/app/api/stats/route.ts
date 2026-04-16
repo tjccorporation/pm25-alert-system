@@ -1,78 +1,116 @@
 import { NextResponse } from 'next/server';
-import { prisma } from '../../../lib/prisma';
+import { prisma } from '../../../lib/prisma'; 
 
-export async function GET() {
+export async function GET(request: Request) {
   try {
-    // ดึงข้อมูลประวัติฝุ่นทั้งหมด เรียงจากเก่าไปใหม่
-    const logs = await prisma.pm25Log.findMany({
-      orderBy: { recordedAt: 'asc' }
-    });
+    // ✨ [เพิ่มใหม่] เช็คว่า URL มีพารามิเตอร์ ?notify=true ต่อท้ายหรือไม่
+    const { searchParams } = new URL(request.url);
+    const isManualNotify = searchParams.get('notify') === 'true';
 
-    if (!logs || logs.length === 0) {
-      return NextResponse.json({ 
-        success: true, 
-        data: { daily: [], monthly: [], yearly: [] } 
-      });
+    const API_KEY = process.env.IQAIR_API_KEY;
+    const LINE_TOKEN = process.env.LINE_ACCESS_TOKEN;
+
+    if (!API_KEY || !LINE_TOKEN) {
+      throw new Error("Missing Environment Variables");
     }
 
-    const groupBy = (array: any[], keyFn: any) => {
-      return array.reduce((result, item) => {
-        const key = keyFn(item);
-        if (!result[key]) result[key] = [];
-        result[key].push(item);
-        return result;
-      }, {});
-    };
+    // 1. ดึงข้อมูลจาก IQAir
+    const res = await fetch(
+      `https://api.airvisual.com/v2/city?city=Yasothon&state=Yasothon&country=Thailand&key=${API_KEY}`,
+      { cache: 'no-store' }
+    );
+    const result = await res.json();
 
-    const thaiMonths = ["ม.ค.", "ก.พ.", "มี.ค.", "เม.ย.", "พ.ค.", "มิ.ย.", "ก.ค.", "ส.ค.", "ก.ย.", "ต.ค.", "พ.ย.", "ธ.ค."];
+    if (result.status !== "success") {
+      throw new Error("Failed to fetch data from IQAir");
+    }
 
-    // --- 📊 ข้อมูลรายวัน (Daily) ---
-    const dailyGroup = groupBy(logs, (log: any) => {
-      const d = new Date(log.recordedAt);
-      return `${d.getDate()} ${thaiMonths[d.getMonth()]}`;
-    });
-    
-    let daily = Object.keys(dailyGroup).map(key => {
-      const items = dailyGroup[key];
-      const avgAqi = items.reduce((sum: number, item: any) => sum + item.aqiValue, 0) / items.length;
-      return { label: key, aqi: Math.round(avgAqi), dateObj: items[0].recordedAt };
-    });
-    // เรียงตามวันที่ แล้วเอา 14 วันล่าสุด (ไม่ตัด dateObj ทิ้งแล้ว เพื่อแก้ TS Error)
-    daily.sort((a, b) => new Date(a.dateObj).getTime() - new Date(b.dateObj).getTime());
-    daily = daily.slice(-14);
+    const aqi = result.data.current.pollution.aqius;
+    const pm25Value = result.data.current.pollution.pr || 0;
+    const stationName = "ยโสธร";
 
-    // --- 📊 ข้อมูลรายเดือน (Monthly) ---
-    const monthlyGroup = groupBy(logs, (log: any) => {
-      const d = new Date(log.recordedAt);
-      return `${thaiMonths[d.getMonth()]} ${d.getFullYear() + 543}`;
-    });
+    // 2. ประมวลผลระดับสีและคำแนะนำ
+    let aqiColor = "";
+    let aqiStatus = "";
+    let recommendation = "";
 
-    let monthly = Object.keys(monthlyGroup).map(key => {
-      const items = monthlyGroup[key];
-      const avgAqi = items.reduce((sum: number, item: any) => sum + item.aqiValue, 0) / items.length;
-      return { label: key.split(' ')[0], aqi: Math.round(avgAqi), dateObj: items[0].recordedAt };
-    });
-    monthly.sort((a, b) => new Date(a.dateObj).getTime() - new Date(b.dateObj).getTime());
+    if (aqi <= 25) {
+      aqiColor = "🔵 สีฟ้า"; aqiStatus = "คุณภาพอากาศดีมาก"; recommendation = "ทำกิจกรรมกลางแจ้งได้ตามปกติ";
+    } else if (aqi <= 50) {
+      aqiColor = "🟢 สีเขียว"; aqiStatus = "คุณภาพอากาศดี"; recommendation = "ทำกิจกรรมกลางแจ้งได้ตามปกติ";
+    } else if (aqi <= 100) {
+      aqiColor = "🟡 สีเหลือง"; aqiStatus = "ปานกลาง"; recommendation = "กลุ่มเสี่ยงควรลดกิจกรรมกลางแจ้ง";
+    } else if (aqi <= 200) {
+      aqiColor = "🟠 สีส้ม"; aqiStatus = "เริ่มมีผลกระทบ"; recommendation = "ลดกิจกรรมกลางแจ้ง หรือสวมหน้ากากอนามัย";
+    } else {
+      aqiColor = "🔴 สีแดง"; aqiStatus = "มีผลกระทบอย่างมาก"; recommendation = "งดกิจกรรมกลางแจ้ง และสวมหน้ากาก N95";
+    }
 
-    // --- 📊 ข้อมูลรายปี (Yearly) ---
-    const yearlyGroup = groupBy(logs, (log: any) => {
-      const d = new Date(log.recordedAt);
-      return `ปี ${d.getFullYear() + 543}`;
-    });
+    // 3. บันทึกสถิติลง Database (บันทึกเพื่อเอากราฟเฉยๆ)
+    const latestLog = await prisma.pm25Log.findFirst({
+      orderBy: { recordedAt: 'desc' },
+    }) as any;
 
-    const yearly = Object.keys(yearlyGroup).map(key => {
-      const items = yearlyGroup[key];
-      const avgAqi = items.reduce((sum: number, item: any) => sum + item.aqiValue, 0) / items.length;
-      return { label: key, aqi: Math.round(avgAqi) };
-    });
+    if (!latestLog || latestLog.aqiValue !== aqi) {
+      await prisma.pm25Log.create({
+        data: {
+          stationId: "YASO-01",
+          stationName: stationName,
+          pm25Value: pm25Value,
+          aqiValue: aqi,
+          isSummary: false,
+          recordedAt: new Date(),
+        },
+      });
+      console.log(`[Database] บันทึกค่าใหม่: ${aqi} (เพื่อแสดงในกราฟ)`);
+    }
 
-    return NextResponse.json({ 
-      success: true, 
-      data: { daily, monthly, yearly } 
+    let notifiedUsersCount = 0;
+
+    // 4. ส่ง LINE เฉพาะตอนที่กดปุ่ม Manual จากหน้าเว็บเท่านั้น
+    if (isManualNotify) {
+      const users = await prisma.lineUser.findMany({ where: { isActive: true } });
+      const userIds = users.map((u: any) => u.lineUserId);
+
+      if (userIds.length > 0) {
+        const now = new Date();
+        const dateStr = now.toLocaleDateString('th-TH', { year: 'numeric', month: 'long', day: 'numeric' });
+        const timeStr = now.toLocaleTimeString('th-TH', { hour: '2-digit', minute: '2-digit' });
+
+        const messageText = `📢 แจ้งเตือนคุณภาพอากาศ (AQI)
+📌 พื้นที่: จังหวัด${stationName}
+⏰ เวลา: ${dateStr} | ${timeStr} น.
+
+📊 ดัชนีคุณภาพอากาศ: ${aqi}
+🚥 ระดับ: ${aqiColor} (${aqiStatus})
+
+🏥 ข้อแนะนำ:
+${recommendation}`;
+
+        const lineRes = await fetch('https://api.line.me/v2/bot/message/multicast', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'Authorization': `Bearer ${LINE_TOKEN}`,
+          },
+          body: JSON.stringify({
+            to: userIds,
+            messages: [{ type: 'text', text: messageText }],
+          }),
+        });
+
+        if (lineRes.ok) {
+          notifiedUsersCount = userIds.length;
+        }
+      }
+    }
+
+    return NextResponse.json({
+      success: true,
+      data: { aqi, status: aqiStatus, notifiedUsers: notifiedUsersCount }
     });
 
   } catch (error: any) {
-    console.error("Stats API Error:", error);
     return NextResponse.json({ success: false, error: error.message }, { status: 500 });
   }
 }

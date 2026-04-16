@@ -1,143 +1,116 @@
 import { NextResponse } from 'next/server';
-// ถอยกลับไปที่โฟลเดอร์ lib เพื่อเรียกใช้งาน prisma client
 import { prisma } from '../../../../lib/prisma';
 
-export async function GET() {
+export async function GET(request: Request) {
   try {
-    // 1. ตรวจสอบ Environment Variables
+    // ✨ [เพิ่มใหม่] เช็คว่า URL มีพารามิเตอร์ ?notify=true ต่อท้ายหรือไม่
+    const { searchParams } = new URL(request.url);
+    const isManualNotify = searchParams.get('notify') === 'true';
+
     const API_KEY = process.env.IQAIR_API_KEY;
     const LINE_TOKEN = process.env.LINE_ACCESS_TOKEN;
-    
+
     if (!API_KEY || !LINE_TOKEN) {
-      throw new Error("Missing API Keys in Environment Variables");
+      throw new Error("Missing Environment Variables");
     }
 
-    // 2. ดึงค่าฝุ่นล่าสุดจาก IQAir (พิกัด: ยโสธร)
+    // 1. ดึงข้อมูลจาก IQAir
     const res = await fetch(
       `https://api.airvisual.com/v2/city?city=Yasothon&state=Yasothon&country=Thailand&key=${API_KEY}`,
-      { cache: 'no-store' } // บังคับไม่ให้แคชข้อมูลเพื่อให้ได้ค่าใหม่ล่าสุดจริง ๆ
+      { cache: 'no-store' }
     );
     const result = await res.json();
 
     if (result.status !== "success") {
-      console.error("IQAir API Error:", result);
       throw new Error("Failed to fetch data from IQAir");
     }
 
     const aqi = result.data.current.pollution.aqius;
-    const pm25Value = result.data.current.pollution.pr || 0; // บางพื้นที่ API อาจไม่ส่งค่าดิบ pr มา
+    const pm25Value = result.data.current.pollution.pr || 0;
     const stationName = "ยโสธร";
 
-    // 3. Logic ประมวลผลระดับสีและคำแนะนำ (AQI Standard)
+    // 2. ประมวลผลระดับสีและคำแนะนำ
     let aqiColor = "";
     let aqiStatus = "";
     let recommendation = "";
 
     if (aqi <= 25) {
-      aqiColor = "🔵 สีฟ้า";
-      aqiStatus = "คุณภาพอากาศดีมาก";
-      recommendation = "ประชาชนทุกคนสามารถทำกิจกรรมกลางแจ้งได้ตามปกติ";
+      aqiColor = "🔵 สีฟ้า"; aqiStatus = "คุณภาพอากาศดีมาก"; recommendation = "ทำกิจกรรมกลางแจ้งได้ตามปกติ";
     } else if (aqi <= 50) {
-      aqiColor = "🟢 สีเขียว";
-      aqiStatus = "คุณภาพอากาศดี";
-      recommendation = "ประชาชนทั่วไปสามารถทำกิจกรรมกลางแจ้งได้ตามปกติ";
+      aqiColor = "🟢 สีเขียว"; aqiStatus = "คุณภาพอากาศดี"; recommendation = "ทำกิจกรรมกลางแจ้งได้ตามปกติ";
     } else if (aqi <= 100) {
-      aqiColor = "🟡 สีเหลือง";
-      aqiStatus = "คุณภาพอากาศปานกลาง";
-      recommendation = "กลุ่มเสี่ยงควรลดระยะเวลาการทำกิจกรรมกลางแจ้ง";
+      aqiColor = "🟡 สีเหลือง"; aqiStatus = "ปานกลาง"; recommendation = "กลุ่มเสี่ยงควรลดกิจกรรมกลางแจ้ง";
     } else if (aqi <= 200) {
-      aqiColor = "🟠 สีส้ม";
-      aqiStatus = "เริ่มมีผลกระทบต่อสุขภาพ";
-      recommendation = "ควรลดกิจกรรมกลางแจ้ง หรือสวมหน้ากากอนามัยเมื่อจำเป็น";
+      aqiColor = "🟠 สีส้ม"; aqiStatus = "เริ่มมีผลกระทบ"; recommendation = "ลดกิจกรรมกลางแจ้ง หรือสวมหน้ากากอนามัย";
     } else {
-      aqiColor = "🔴 สีแดง";
-      aqiStatus = "มีผลกระทบต่อสุขภาพอย่างมาก";
-      recommendation = "ควรงดกิจกรรมกลางแจ้งทุกชนิด และสวมหน้ากาก N95";
+      aqiColor = "🔴 สีแดง"; aqiStatus = "มีผลกระทบอย่างมาก"; recommendation = "งดกิจกรรมกลางแจ้ง และสวมหน้ากาก N95";
     }
 
-    // 4. บันทึกสถิติลง Supabase (บันทึกเฉพาะเมื่อค่า AQI เปลี่ยนแปลง)
-    try {
-      // ในส่วนของข้อ 4
-      const latestLog = await prisma.pm25Log.findFirst({
-        // ลบ where ออกชั่วคราวถ้ายังไม่ได้ generate client ใหม่
-        orderBy: { recordedAt: 'desc' },
-      }) as any; // ใช้ as any เพื่อบอก TypeScript ว่าไม่ต้องตรวจ Type ตรงนี้แรงเกินไป
+    // 3. บันทึกสถิติลง Database (บันทึกเพื่อเอากราฟเฉยๆ)
+    const latestLog = await prisma.pm25Log.findFirst({
+      orderBy: { recordedAt: 'desc' },
+    }) as any;
 
-      // ถ้าไม่มีข้อมูลเดิม หรือ ค่า AQI ใหม่ไม่เท่ากับค่าล่าสุด -> บันทึกแถวใหม่
-      if (!latestLog || latestLog.aqiValue !== aqi) {
-        await prisma.pm25Log.create({
-          data: {
-            stationId: "YASO-01",
-            stationName: stationName,
-            pm25Value: pm25Value,
-            aqiValue: aqi,
-            isSummary: false,
-            recordedAt: new Date(),
-          },
-        });
-        console.log(`[Database] บันทึกค่าใหม่: ${aqi} (มีการเปลี่ยนแปลง)`);
-      } else {
-        console.log(`[Database] ค่า AQI ยังเป็น ${aqi} เท่าเดิม -> ข้ามการบันทึก`);
-      }
-    } catch (dbError) {
-      console.error("[Database Error]:", dbError);
+    if (!latestLog || latestLog.aqiValue !== aqi) {
+      await prisma.pm25Log.create({
+        data: {
+          stationId: "YASO-01",
+          stationName: stationName,
+          pm25Value: pm25Value,
+          aqiValue: aqi,
+          isSummary: false,
+          recordedAt: new Date(),
+        },
+      });
+      console.log(`[Database] บันทึกค่าใหม่: ${aqi} (เพื่อแสดงในกราฟ)`);
     }
 
-    // 5. ดึงรายชื่อ User ที่ Active และส่ง LINE Notification
-    const users = await prisma.lineUser.findMany({
-      where: { isActive: true }
-    });
-    const userIds = users.map((u) => u.lineUserId);
+    let notifiedUsersCount = 0;
 
-    if (userIds.length > 0) {
-      const now = new Date();
-      const dateStr = now.toLocaleDateString('th-TH', { 
-        year: 'numeric', month: 'long', day: 'numeric' 
-      });
-      const timeStr = now.toLocaleTimeString('th-TH', { 
-        hour: '2-digit', minute: '2-digit' 
-      });
+    // 4. ส่ง LINE เฉพาะตอนที่กดปุ่ม Manual จากหน้าเว็บเท่านั้น
+    if (isManualNotify) {
+      const users = await prisma.lineUser.findMany({ where: { isActive: true } });
+      const userIds = users.map((u: any) => u.lineUserId);
 
-      const messageText = `📢 รายงานคุณภาพอากาศ (AQI)
+      if (userIds.length > 0) {
+        const now = new Date();
+        const dateStr = now.toLocaleDateString('th-TH', { year: 'numeric', month: 'long', day: 'numeric' });
+        const timeStr = now.toLocaleTimeString('th-TH', { hour: '2-digit', minute: '2-digit' });
+
+        const messageText = `📢 แจ้งเตือนคุณภาพอากาศ (AQI)
 📌 พื้นที่: จังหวัด${stationName}
-⏰ ข้อมูลวันที่: ${dateStr} | ${timeStr} น.
+⏰ เวลา: ${dateStr} | ${timeStr} น.
 
 📊 ดัชนีคุณภาพอากาศ: ${aqi}
 🚥 ระดับ: ${aqiColor} (${aqiStatus})
 
 🏥 ข้อแนะนำ:
-${recommendation}
+${recommendation}`;
 
-📉 ดูสถิติย้อนหลังและกราฟละเอียดได้ที่:
-[ระบุลิงก์เว็บไซต์ของคุณ]`;
+        const lineRes = await fetch('https://api.line.me/v2/bot/message/multicast', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'Authorization': `Bearer ${LINE_TOKEN}`,
+          },
+          body: JSON.stringify({
+            to: userIds,
+            messages: [{ type: 'text', text: messageText }],
+          }),
+        });
 
-      const lineRes = await fetch('https://api.line.me/v2/bot/message/multicast', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'Authorization': `Bearer ${LINE_TOKEN}`,
-        },
-        body: JSON.stringify({
-          to: userIds,
-          messages: [{ type: 'text', text: messageText }],
-        }),
-      });
-
-      if (!lineRes.ok) {
-        console.error("LINE API Error:", await lineRes.json());
+        if (lineRes.ok) {
+          notifiedUsersCount = userIds.length;
+        }
       }
     }
 
     return NextResponse.json({
       success: true,
-      data: { aqi, status: aqiStatus, notifiedUsers: userIds.length }
+      data: { aqi, status: aqiStatus, notifiedUsers: notifiedUsersCount }
     });
 
   } catch (error: any) {
-    console.error("Cron Job Error:", error);
-    return NextResponse.json(
-      { success: false, error: error.message },
-      { status: 500 }
-    );
+    return NextResponse.json({ success: false, error: error.message }, { status: 500 });
   }
 }
