@@ -1,0 +1,29 @@
+generator client {
+  provider = "prisma-client-js"
+}
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")  // ใส่กลับมาได้เลยครับใน v6
+}
+
+model LineUser {
+  id             String   @id @default(uuid())
+  lineUserId     String   @unique
+  displayName    String?
+  alertThreshold Float    @default(50.0)
+  isActive       Boolean  @default(true)
+  createdAt      DateTime @default(now())
+
+  @@map("line_users")
+}
+
+model Pm25Log {
+  id          Int      @id @default(autoincrement())
+  stationId   String
+  stationName String
+  pm25Value   Float
+  aqiValue    Int?
+  recordedAt  DateTime @default(now())
+
+  @@map("pm25_logs")
+}
