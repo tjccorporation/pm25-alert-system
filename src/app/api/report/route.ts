@@ -11,28 +11,30 @@ export async function POST(req: Request) {
       return NextResponse.json({ success: false, error: "Missing coordinates" }, { status: 400 });
     }
 
-    // ✨ ใช้ ExecuteRaw เพื่อบันทึกลงฟิลด์ Geography (PostGIS)
-    // หมายเหตุ: ชื่อคอลัมน์ใน "" ต้องตรงกับใน Prisma Schema/Database เป๊ะๆ
+    // 🟢 1. บันทึกข้อมูลคนแจ้งจาก LINE (Upsert: มีแล้วอัปเดต / ยังไม่มีให้สร้างใหม่)
+    // การทำแบบนี้จะทำให้ระบบจำได้ว่าใครเป็นคนส่ง และติดตามสถานะได้
+    if (userId) {
+      await prisma.lineUser.upsert({
+        where: { lineUserId: userId },
+        update: { displayName: reporterName }, // อัปเดตชื่อเผื่อเขาเปลี่ยนชื่อในไลน์
+        create: { 
+          lineUserId: userId, 
+          displayName: reporterName 
+        },
+      });
+    }
+
+    // ✨ 2. ใช้ ExecuteRaw เพื่อบันทึกลงฟิลด์ Geography (PostGIS)
     await prisma.$executeRaw`
       INSERT INTO "disaster_reports" (
-        "id", 
-        "userId", 
-        "reporterName", 
-        "reporterPhone", 
-        "type", 
-        "description", 
-        "locationDetails", 
-        "latitude", 
-        "longitude", 
-        "location", 
-        "imageUrl", 
-        "status", 
-        "createdAt", 
-        "updatedAt"
+        "id", "userId", "reporterName", "reporterPhone", 
+        "type", "description", "locationDetails", 
+        "latitude", "longitude", "location", 
+        "imageUrl", "status", "createdAt", "updatedAt"
       )
       VALUES (
         gen_random_uuid(), 
-        ${userId || null},  // 👈 แก้เป็นแบบนี้ครับ เพื่อเปลี่ยนค่าว่าง ("") ให้เป็น null
+        ${userId || null}, 
         ${reporterName}, 
         ${reporterPhone}, 
         ${type}, 
@@ -50,7 +52,6 @@ export async function POST(req: Request) {
 
     return NextResponse.json({ success: true });
   } catch (error: any) {
-    // 🚩 พิมพ์ Error ออกมาดูที่ Terminal ของคุณ (ตัวที่รัน npm run dev หรือ vercel logs)
     console.error("❌ SQL Insert Error:", error.message);
     return NextResponse.json({ 
       success: false, 
