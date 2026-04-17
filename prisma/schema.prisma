@@ -5,30 +5,66 @@ generator client {
 datasource db {
   provider  = "postgresql"
   url       = env("DATABASE_URL")
-  directUrl = env("DIRECT_URL") // เพิ่มตรงนี้เพื่อให้ Prisma คุยกับ Supabase ได้เสถียรขึ้น
+  directUrl = env("DIRECT_URL")
 }
 
 model LineUser {
   id             String   @id @default(uuid())
   lineUserId     String   @unique
   displayName    String?
-  alertThreshold Float    @default(50.0)
+  area           String? // ระบุชุมชน/หมู่บ้าน
+  alertThreshold Float    @default(95.0)
   isActive       Boolean  @default(true)
   createdAt      DateTime @default(now())
+
+  disasterReports DisasterReport[]
 
   @@map("line_users")
 }
 
 model Pm25Log {
   id          Int      @id @default(autoincrement())
-  stationId   String   @default("YASO_01") // ใส่ค่า Default ไว้กัน Error
-  stationName String   @default("Yasothon City")
+  stationId   String   @default("YASO_01")
+  stationName String   @default("ยโสธร")
   pm25Value   Float    @default(0)
   aqiValue    Int?
+  isSummary   Boolean  @default(false) // ใช้ล็อกแจ้งเตือนวันละครั้ง
   recordedAt  DateTime @default(now())
-  
-  // เพิ่ม Field นี้เพื่อแยกข้อมูล "รายนาที" กับ "สรุปรายวัน"
-  isSummary   Boolean  @default(false) 
 
   @@map("pm25_logs")
+}
+
+// prisma/schema.prisma
+
+model DisasterReport {
+  id              String   @id @default(uuid())
+  userId          String?  
+
+  // 🟢 เติม ? หลัง LineUser เพื่อบอกว่า "ผู้แจ้งอาจจะไม่มีข้อมูลในระบบก็ได้" 🟢
+  user            LineUser? @relation(fields: [userId], references: [lineUserId])
+  
+  reporterName    String? 
+  reporterPhone   String? 
+  type            String
+  description     String   @db.Text
+  locationDetails String?  @db.Text
+  latitude        Float?
+  longitude       Float?
+  status          String   @default("pending")
+  updateNote      String?  @db.Text
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+  imageUrl        String?  @db.Text 
+  
+  @@map("disaster_reports")
+}
+
+model CommunityAlert {
+  id        String   @id @default(uuid())
+  category  String // น้ำไม่ไหล, ไฟดับ, ปิดถนน, ขยะ, ฝนตกหนัก
+  area      String // พื้นที่เป้าหมาย
+  message   String   @db.Text
+  createdAt DateTime @default(now())
+
+  @@map("community_alerts")
 }

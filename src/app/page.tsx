@@ -60,26 +60,7 @@ export default function Home() {
           </div>
         </div>
 
-        {/* กล่องกดส่งแจ้งเตือน Manual */}
-        <div className="bg-white rounded-xl shadow-sm p-8 border border-gray-100 flex flex-col items-center justify-center py-12 mb-8 text-center">
-          <h2 className="text-2xl font-bold text-gray-800 mb-2">Manual Broadcast</h2>
-          <p className="text-gray-500 mb-8 max-w-md">กดปุ่มนี้เพื่อดึงค่าฝุ่นล่าสุดจาก IQAir บันทึกลงฐานข้อมูล และส่งแจ้งเตือนหาผู้ใช้ทุกคนผ่าน LINE ทันที</p>
-          
-          <button 
-            onClick={handleManualBroadcast}
-            disabled={isSending}
-            className={`px-8 py-4 rounded-full font-bold text-white text-lg transition-all shadow-md flex items-center gap-2 ${isSending ? 'bg-gray-400 cursor-not-allowed' : 'bg-blue-600 hover:bg-blue-700 hover:shadow-lg hover:-translate-y-1'}`}
-          >
-            {isSending ? (
-              <>
-                <div className="w-5 h-5 border-2 border-white border-t-transparent rounded-full animate-spin"></div>
-                กำลังทำงาน...
-              </>
-            ) : (
-              '📢 Send Alert Now'
-            )}
-          </button>
-        </div>
+      
 
         {/* กราฟสถิติ */}
         <Pm25Dashboard />

@@ -3,6 +3,7 @@ import { prisma } from '../../../lib/prisma';
 
 export async function GET() {
   try {
+    // 1. ดึงข้อมูลทั้งหมด
     const logs = await prisma.pm25Log.findMany({
       orderBy: { recordedAt: 'asc' }
     });
@@ -13,14 +14,19 @@ export async function GET() {
 
     const thaiMonths = ["ม.ค.", "ก.พ.", "มี.ค.", "เม.ย.", "พ.ค.", "มิ.ย.", "ก.ค.", "ส.ค.", "ก.ย.", "ต.ค.", "พ.ย.", "ธ.ค."];
 
-    // --- 📊 ข้อมูลรายวัน (โชว์ 24 จุดล่าสุดเพื่อให้เห็นกราฟรายชั่วโมง) ---
+    // --- 📊 ข้อมูลรายชั่วโมง (24 จุดล่าสุด) ---
     const recentLogs = await prisma.pm25Log.findMany({
       take: 24,
       orderBy: { recordedAt: 'desc' },
     });
 
     const daily = recentLogs.reverse().map((log: any) => ({
-      label: new Date(log.recordedAt).toLocaleTimeString('th-TH', { hour: '2-digit', minute: '2-digit' }),
+      // ✅ บังคับการแสดงผลเวลาเป็น Asia/Bangkok
+      label: new Date(log.recordedAt).toLocaleTimeString('th-TH', { 
+        hour: '2-digit', 
+        minute: '2-digit',
+        timeZone: 'Asia/Bangkok' 
+      }),
       aqi: log.aqiValue,
     }));
 
@@ -36,7 +42,8 @@ export async function GET() {
 
     // --- 📊 ข้อมูลรายเดือน (เฉลี่ยรายวัน) ---
     const monthlyGroup = groupBy(logs, (log: any) => {
-      const d = new Date(log.recordedAt);
+      // ✅ จัดกลุ่มตามวันที่ในเวลาไทย
+      const d = new Date(new Date(log.recordedAt).toLocaleString("en-US", { timeZone: "Asia/Bangkok" }));
       return `${d.getDate()} ${thaiMonths[d.getMonth()]}`;
     });
 
@@ -48,7 +55,8 @@ export async function GET() {
 
     // --- 📊 ข้อมูลรายปี (เฉลี่ยรายเดือน) ---
     const yearlyGroup = groupBy(logs, (log: any) => {
-      const d = new Date(log.recordedAt);
+      // ✅ จัดกลุ่มตามเดือนในเวลาไทย
+      const d = new Date(new Date(log.recordedAt).toLocaleString("en-US", { timeZone: "Asia/Bangkok" }));
       return `${thaiMonths[d.getMonth()]} ${d.getFullYear() + 543}`;
     });
 

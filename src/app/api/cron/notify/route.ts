@@ -24,6 +24,9 @@ export async function GET(request: Request) {
     const aqi = result.data.current.pollution.aqius;
     const pm25Value = result.data.current.pollution.pr || 0;
     const stationName = "ยโสธร";
+    
+    const now = new Date();
+    const thaiTime = new Date(now.toLocaleString("en-US", { timeZone: "Asia/Bangkok" }));
 
     // 2. ประมวลผลระดับสี (ตามเกณฑ์ AQI)
     const getAqiInfo = (val: number) => {
@@ -43,18 +46,18 @@ export async function GET(request: Request) {
         pm25Value: pm25Value,
         aqiValue: aqi,
         isSummary: false,
-        recordedAt: new Date(),
+        recordedAt: thaiTime, // ✅ เปลี่ยนจาก new Date() เป็น thaiTime
       },
     });
 
-    // 4. Logic การแจ้งเตือน (เงื่อนไข: วันละครั้ง และ AQI > 95)
+    // 4. Logic การแจ้งเตือน
     let shouldNotify = false;
 
     if (isManualNotify) {
-      shouldNotify = true; // ถ้ากดมือถือจากหน้าเว็บ ให้ส่งทันที
+      shouldNotify = true;
     } else if (aqi > 95) {
-      // ตรวจสอบว่าวันนี้มีการแจ้งเตือน (isSummary: true) ไปแล้วหรือยัง
-      const startOfDay = new Date();
+      // 📌 2. ปรับการหาจุดเริ่มต้นของวันให้เป็น 00:00 น. ของไทย
+      const startOfDay = new Date(thaiTime); 
       startOfDay.setHours(0, 0, 0, 0);
 
       const alreadyNotified = await prisma.pm25Log.findFirst({
@@ -66,7 +69,6 @@ export async function GET(request: Request) {
 
       if (!alreadyNotified) {
         shouldNotify = true;
-        // บันทึกไว้ว่าวันนี้แจ้งเตือนไปแล้ว (สร้าง Log พิเศษที่มี isSummary: true)
         await prisma.pm25Log.create({
           data: {
             stationId: "YASO_01",
@@ -74,7 +76,7 @@ export async function GET(request: Request) {
             pm25Value: pm25Value,
             aqiValue: aqi,
             isSummary: true, 
-            recordedAt: new Date(),
+            recordedAt: thaiTime, // ✅ เปลี่ยนเป็น thaiTime
           },
         });
       }
@@ -87,9 +89,15 @@ export async function GET(request: Request) {
       const userIds = users.map((u: any) => u.lineUserId);
 
       if (userIds.length > 0) {
-        const timeStr = new Date().toLocaleTimeString('th-TH', { hour: '2-digit', minute: '2-digit' });
+        // 📌 3. ปรับการแสดงเวลาในข้อความ LINE ให้เป็นเวลาไทย
+        const timeStr = thaiTime.toLocaleTimeString('th-TH', { 
+            hour: '2-digit', 
+            minute: '2-digit',
+            timeZone: 'Asia/Bangkok' 
+        });
+        
         const messageText = `⚠️ แจ้งเตือนฝุ่นเกินมาตรฐาน!\n📌 พื้นที่: ${stationName}\n⏰ เวลา: ${timeStr} น.\n\n📊 AQI: ${aqi}\n🚥 ระดับ: ${info.color}\n🏥 คำแนะนำ: ${info.advice}\n\n*ระบบจะแจ้งเตือนอัตโนมัติเพียงวันละ 1 ครั้งเมื่อค่าฝุ่นเกิน 95 เท่านั้น`;
-
+        
         await fetch('https://api.line.me/v2/bot/message/multicast', {
           method: 'POST',
           headers: {
