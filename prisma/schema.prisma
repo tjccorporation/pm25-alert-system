@@ -9,13 +9,19 @@ datasource db {
 }
 
 model LineUser {
-  id             String           @id @default(uuid())
-  lineUserId     String           @unique
+  id             String         @id @default(uuid())
+  lineUserId     String         @unique
   displayName    String?
-  area           String? // ระบุชุมชน/หมู่บ้าน
-  alertThreshold Float            @default(95.0)
-  isActive       Boolean          @default(true)
-  createdAt      DateTime         @default(now())
+  area           String?        // ระบุชุมชน/หมู่บ้าน
+  
+  // ✨ เพิ่ม 3 บรรทัดนี้ เพื่อให้คำนวณรัศมีแจ้งเตือนได้! ✨
+  latitude       Float?
+  longitude      Float?
+  location       Unsupported("geography(Point, 4326)")?
+
+  alertThreshold Float          @default(95.0)
+  isActive       Boolean        @default(true)
+  createdAt      DateTime       @default(now())
 
   disasterReports DisasterReport[]
 
@@ -23,15 +29,16 @@ model LineUser {
 }
 
 model Pm25Log {
-  id          Int      @id @default(autoincrement())
-  stationId   String   @default("YASO_01")
-  stationName String   @default("ยโสธร")
-  pm25Value   Float    @default(0)
-  aqiValue    Int?
-  isSummary   Boolean  @default(false) // ใช้ล็อกแจ้งเตือนวันละครั้ง
-  recordedAt  DateTime @default(now())
-
-  @@map("pm25_logs")
+  id           String   @id @default(cuid())
+  stationId    String
+  stationName  String
+  pm25Value    Float
+  pm10Value    Float    @default(0)
+  aqiValue     Int
+  isSummary    Boolean  @default(false)
+  recordedAt   DateTime
+  createdAt    DateTime @default(now())
+  @@unique([stationId, recordedAt]) 
 }
 
 model DisasterReport {
@@ -47,7 +54,6 @@ model DisasterReport {
   latitude        Float?
   longitude       Float?
 
-  // ✨ ✨ นี่คือบรรทัดสำคัญที่หายไปครับ! ต้องใส่ไว้ Prisma จะได้ไม่ลบคอลัมน์แผนที่ทิ้ง ✨ ✨
   location        Unsupported("geography(Point, 4326)")?
 
   status          String         @default("pending")
@@ -56,13 +62,11 @@ model DisasterReport {
   updatedAt       DateTime       @updatedAt
   imageUrl        String?        @db.Text 
   
-  // 🟢 เชื่อมโยงไปยังตารางประวัติการอัปเดต
   updates         ReportUpdate[] 
   
   @@map("disaster_reports")
 }
 
-// 🟢 เพิ่มตารางใหม่: สำหรับเก็บประวัติการทำงานของเจ้าหน้าที่ (Timeline)
 model ReportUpdate {
   id        String         @id @default(uuid())
   reportId  String
@@ -76,8 +80,8 @@ model ReportUpdate {
 
 model CommunityAlert {
   id        String   @id @default(uuid())
-  category  String // น้ำไม่ไหล, ไฟดับ, ปิดถนน, ขยะ, ฝนตกหนัก
-  area      String // พื้นที่เป้าหมาย
+  category  String   // น้ำไม่ไหล, ไฟดับ, ปิดถนน, ขยะ, ฝนตกหนัก
+  area      String   // พื้นที่เป้าหมาย
   message   String   @db.Text
   createdAt DateTime @default(now())
 
@@ -88,4 +92,14 @@ model AqiCache {
   id        Int      @id @default(1)
   aqi       Int
   updatedAt DateTime @updatedAt
+
+  @@map("aqi_cache") 
 }
+
+model SystemSetting {
+  key       String   @id // เช่น 'LINE_NOTIFY_ENABLED', 'AQI_NOTIFY_THRESHOLD'
+  value     String
+  updatedAt DateTime @updatedAt
+}
+
+// ❌ ลบ model Report อันเก่าออกแล้วครับ

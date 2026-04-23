@@ -1,0 +1,15 @@
+name: Sync AQI Every 15 Mins
+
+on:
+  schedule:
+    # รันทุก 15 นาที (Cron format ของ GitHub)
+    - cron: '*/15 * * * *'
+  workflow_dispatch: # ยอมให้เรากดรันเองแมนนวลได้
+
+jobs:
+  hit-api:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Call Sync API
+        run: |
+          curl -X GET "https://pm25-alert-system-supabase.vercel.app/api/cron/sync-aqi" \

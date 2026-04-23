@@ -5,8 +5,8 @@ export async function POST(request: Request) {
   const { username, password } = await request.json();
 
   // กำหนด Username/Password เบื้องต้น (แนะนำให้เก็บใน .env ในภายหลัง)
-  const ADMIN_USER = "admin12345";
-  const ADMIN_PASS = "yaso12345"; // เปลี่ยนเป็นรหัสที่คุณต้องการ
+  const ADMIN_USER = "ubonadmin"; // เปลี่ยนเป็นชื่อผู้ใช้ที่คุณต้องการ
+  const ADMIN_PASS = "123456789"; // เปลี่ยนเป็นรหัสที่คุณต้องการ
 
   if (username === ADMIN_USER && password === ADMIN_PASS) {
     // ถ้าถูก ให้สร้าง Cookie ชื่อ 'admin_session'

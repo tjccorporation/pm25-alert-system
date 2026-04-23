@@ -1,8 +1,0 @@
-{
-  "crons": [
-    {
-      "path": "/api/cron/sync-aqi",
-      "schedule": "0,15,30,45 * * * *"
-    }
-  ]
-}

@@ -2,54 +2,68 @@ import { NextResponse } from 'next/server';
 import { prisma } from '../../../../lib/prisma';
 
 const LINE_ACCESS_TOKEN = process.env.LINE_ACCESS_TOKEN;
-const IQAIR_API_KEY = process.env.IQAIR_API_KEY;
 
-async function getPM25Data() {
-  const CACHE_MINUTES = 15; // ⏱️ ตั้งค่าเวลา Cache 15 นาที
-
+// ─────────────────────────────────────────────
+// ดึงข้อมูล PM2.5 จาก Air4Thai
+// ─────────────────────────────────────────────
+async function getPM25Data(): Promise<{ aqi: number; pm25: string; pm10: string; updatedAt: Date } | null> {
   try {
-    // 1. ลองดึงค่าล่าสุดจาก Database (id: 1)
-    const cachedData = await prisma.aqiCache.findUnique({ where: { id: 1 } });
+    const cachedData = await prisma.aqiCache.findUnique({ where: { id: 1 } }).catch(() => null);
+
+    const res = await fetch('http://air4thai.pcd.go.th/services/getNewAQI_JSON.php', { cache: 'no-store' });
+    const data = await res.json();
+
+    const ubonStation = data.stations.find((s: any) =>
+      s.nameEN.includes("OTOP Center") || s.areaTH.includes("อุบลราชธานี")
+    );
+
+    if (ubonStation && ubonStation.AQILast) {
+      const dateStr = `${ubonStation.AQILast.date}T${ubonStation.AQILast.time}:00+07:00`;
+      const updateTime = new Date(dateStr);
+
+      const pm25ValueRaw = ubonStation.AQILast.PM25.value;
+      const pm10ValueRaw = ubonStation.AQILast.PM10.value;
+
+      const pm25 = pm25ValueRaw !== "-" ? parseFloat(pm25ValueRaw) : 0;
+      const pm10 = pm10ValueRaw !== "-" ? String(pm10ValueRaw) : "-";
+
+      let realUsAqi = 0;
+      if (pm25 > 0) {
+        let cL = 0, cH = 12, iL = 0, iH = 50;
+        if (pm25 > 12.0 && pm25 <= 35.4)   { cL = 12.1; cH = 35.4; iL = 51;  iH = 100; }
+        else if (pm25 > 35.4 && pm25 <= 55.4)   { cL = 35.5; cH = 55.4; iL = 101; iH = 150; }
+        else if (pm25 > 55.4 && pm25 <= 150.4)  { cL = 55.5; cH = 150.4; iL = 151; iH = 200; }
+        else if (pm25 > 150.4 && pm25 <= 250.4) { cL = 150.5; cH = 250.4; iL = 201; iH = 300; }
+        else if (pm25 > 250.4 && pm25 <= 350.4) { cL = 250.5; cH = 350.4; iL = 301; iH = 400; }
+        else if (pm25 > 350.4)                  { cL = 350.5; cH = 500.4; iL = 401; iH = 500; }
+
+        realUsAqi = Math.round(((iH - iL) / (cH - cL)) * (pm25 - cL) + iL);
+      }
+
+      if (!cachedData || cachedData.updatedAt.getTime() !== updateTime.getTime()) {
+        await prisma.aqiCache.upsert({
+          where: { id: 1 },
+          update: { aqi: realUsAqi, updatedAt: updateTime },
+          create: { id: 1, aqi: realUsAqi, updatedAt: updateTime }
+        }).catch(() => null);
+      }
+
+      return { aqi: realUsAqi, pm25: pm25 > 0 ? pm25.toFixed(1) : "-", pm10, updatedAt: updateTime };
+    }
 
     if (cachedData) {
-      const now = new Date();
-      const diffInMinutes = (now.getTime() - cachedData.updatedAt.getTime()) / (1000 * 60);
-
-      // ✅ ถ้าเวลายังไม่เกิน 15 นาที ให้คืนค่าจาก Cache ทันที
-      if (diffInMinutes < CACHE_MINUTES) {
-        console.log(`🚀 Using Cache AQI: ${cachedData.aqi} (Updated ${Math.round(diffInMinutes)}m ago)`);
-        return cachedData.aqi;
-      }
+      return { aqi: cachedData.aqi, pm25: "อิงจาก Cache", pm10: "-", updatedAt: cachedData.updatedAt };
     }
-
-    // 2. 🌐 ถ้าไม่มี Cache หรือหมดอายุ ให้ดึงจาก IQAir API จริงๆ
-    console.log("🛰️ Fetching new data from IQAir API...");
-    const url = `https://api.airvisual.com/v2/nearest_city?lat=15.2287&lon=104.8564&key=${IQAIR_API_KEY}`;
-    const res = await fetch(url);
-    const result = await res.json();
-
-    if (result.status === "success") {
-      const newAqi = result.data.current.pollution.aqius;
-
-      // 3. 💾 บันทึกค่าใหม่ลง Database เพื่อทำ Cache รอบถัดไป
-      await prisma.aqiCache.upsert({
-        where: { id: 1 },
-        update: { aqi: newAqi },
-        create: { id: 1, aqi: newAqi },
-      });
-
-      return newAqi;
-    }
-    
-    // ถ้า API พังแต่มี Cache เก่า ให้ใช้ของเก่าไปก่อนดีกว่าไม่ขึ้นอะไรเลย
-    return cachedData ? cachedData.aqi : null;
-
+    return null;
   } catch (e) {
-    console.error("AQI Cache/Fetch Error:", e);
+    console.error("Air4Thai Fetch Error:", e);
     return null;
   }
 }
 
+// ─────────────────────────────────────────────
+// POST Webhook Handler
+// ─────────────────────────────────────────────
 export async function POST(req: Request) {
   try {
     if (!LINE_ACCESS_TOKEN) {
@@ -65,29 +79,33 @@ export async function POST(req: Request) {
         const replyToken = event.replyToken;
         if (!lineUserId) continue;
 
+        // ── Follow Event ──────────────────────────────────
         if (event.type === 'follow') {
           await prisma.lineUser.upsert({
             where: { lineUserId },
             update: { isActive: true },
             create: { lineUserId },
           });
-          await sendLineReply(replyToken,
-            "ยินดีต้อนรับสู่ ศูนย์เฝ้าระวังมลพิษและแจ้งเหตุ เทศบาลเมืองอุบลราชธานี 🏙️\n\nกดเมนูด้านล่างเพื่อ:\n📍 แจ้งปัญหาในชุมชน\n📊 เช็คค่าฝุ่น PM2.5\n🔍 ติดตามสถานะงาน"
-          );
+          await sendFlexWelcome(replyToken);
+          continue;
         }
 
+        // ── Text Message ──────────────────────────────────
         if (event.type === 'message' && event.message.type === 'text') {
           const msg = event.message.text.trim();
 
+          // ➡️ ตรวจสอบคุณภาพอากาศ
           if (['ตรวจสอบคุณภาพอากาศ', 'เช็คฝุ่น', 'เช็คฝุ่นวันนี้'].includes(msg)) {
-            const aqi = await getPM25Data();
-            if (!aqi) {
-              await sendLineReply(replyToken, "ขออภัยครับ ไม่สามารถเชื่อมต่อสถานีวัดคุณภาพอากาศได้ในขณะนี้ กรุณาลองใหม่ภายหลังครับ 😥");
-              continue;
+            const aqiData = await getPM25Data();
+            if (!aqiData) {
+              await sendLineReply(replyToken, "⚠️ ขออภัยครับ ไม่สามารถดึงข้อมูลคุณภาพอากาศได้ในขณะนี้\nกรุณาลองใหม่อีกครั้งในอีกสักครู่");
+            } else {
+              await sendFlexAQI(replyToken, aqiData.aqi, aqiData.pm25, aqiData.pm10, aqiData.updatedAt);
             }
-            await sendFlexAQI(replyToken, aqi);
+            continue;
           }
 
+          // ➡️ ติดตามสถานะงาน
           if (['เช็คสถานะการแจ้งเหตุ', 'ติดตามเรื่อง', 'เช็คสถานะงาน'].includes(msg)) {
             const userReports = await prisma.disasterReport.findMany({
               where: { userId: lineUserId },
@@ -96,10 +114,11 @@ export async function POST(req: Request) {
             });
 
             if (userReports.length === 0) {
-              await sendLineReply(replyToken, "ท่านยังไม่มีประวัติการแจ้งเหตุในระบบครับ 📭");
+              await sendLineReply(replyToken, "📭 ท่านยังไม่มีประวัติการแจ้งเหตุในระบบครับ\n\nกดปุ่ม \"แจ้งปัญหาในชุมชน\" เพื่อเริ่มต้นแจ้งเหตุได้เลย");
             } else {
               await sendFlexStatus(replyToken, userReports);
             }
+            continue;
           }
         }
       }
@@ -111,6 +130,9 @@ export async function POST(req: Request) {
   }
 }
 
+// ─────────────────────────────────────────────
+// Helper: ส่ง Text ธรรมดา
+// ─────────────────────────────────────────────
 async function sendLineReply(replyToken: string, text: string) {
   await fetch('https://api.line.me/v2/bot/message/reply', {
     method: 'POST',
@@ -123,112 +145,274 @@ async function sendLineReply(replyToken: string, text: string) {
 }
 
 // ─────────────────────────────────────────────
-// Flex: การ์ดรายงาน AQI
+// Flex: Welcome Card (ต้อนรับผู้ใช้ใหม่)
 // ─────────────────────────────────────────────
-async function sendFlexAQI(replyToken: string, aqi: number) {
-  type Recommendation = {
-    icon: string;
-    text: string;
-    linkLabel?: string;
+async function sendFlexWelcome(replyToken: string) {
+  const bubble = {
+    type: "bubble",
+    size: "mega",
+    header: {
+      type: "box",
+      layout: "vertical",
+      backgroundColor: "#0d2b5e",
+      paddingAll: "24px",
+      contents: [
+        {
+          type: "box",
+          layout: "horizontal",
+          contents: [
+            {
+              type: "box",
+              layout: "vertical",
+              backgroundColor: "#FFFFFF22",
+              cornerRadius: "50px",
+              paddingStart: "12px", paddingEnd: "12px",
+              paddingTop: "6px", paddingBottom: "6px",
+              contents: [
+                { type: "text", text: "🏙️  เทศบาลเมืองอุบลราชธานี", size: "xxs", color: "#ccddff", weight: "bold" }
+              ]
+            },
+            { type: "filler" }
+          ]
+        },
+        { type: "text", text: "ยินดีต้อนรับ", size: "xxl", weight: "bold", color: "#ffffff", margin: "lg" },
+        { type: "text", text: "ศูนย์เฝ้าระวังมลพิษและแจ้งเหตุ", size: "sm", color: "#99bbee", margin: "xs" },
+      ]
+    },
+    body: {
+      type: "box",
+      layout: "vertical",
+      paddingAll: "20px",
+      spacing: "md",
+      contents: [
+        { type: "text", text: "บริการที่ท่านสามารถใช้งานได้", size: "xs", weight: "bold", color: "#888888" },
+        {
+          type: "box",
+          layout: "horizontal",
+          margin: "md",
+          contents: [
+            {
+              type: "box", layout: "vertical", backgroundColor: "#eef4ff", cornerRadius: "12px",
+              paddingAll: "14px", flex: 1, alignItems: "center",
+              contents: [
+                { type: "text", text: "📍", size: "xl", align: "center" },
+                { type: "text", text: "แจ้งปัญหา", size: "xs", weight: "bold", color: "#1a3a6e", margin: "sm", align: "center" },
+                { type: "text", text: "ในชุมชน", size: "xxs", color: "#6688aa", align: "center" }
+              ]
+            },
+            { type: "box", width: "10px", layout: "vertical", contents: [] },
+            {
+              type: "box", layout: "vertical", backgroundColor: "#eef8f2", cornerRadius: "12px",
+              paddingAll: "14px", flex: 1, alignItems: "center",
+              contents: [
+                { type: "text", text: "🌿", size: "xl", align: "center" },
+                { type: "text", text: "เช็คฝุ่น", size: "xs", weight: "bold", color: "#1a5e34", margin: "sm", align: "center" },
+                { type: "text", text: "PM2.5", size: "xxs", color: "#4a8862", align: "center" }
+              ]
+            },
+            { type: "box", width: "10px", layout: "vertical", contents: [] },
+            {
+              type: "box", layout: "vertical", backgroundColor: "#fff8ee", cornerRadius: "12px",
+              paddingAll: "14px", flex: 1, alignItems: "center",
+              contents: [
+                { type: "text", text: "🔍", size: "xl", align: "center" },
+                { type: "text", text: "ติดตาม", size: "xs", weight: "bold", color: "#7a4a00", margin: "sm", align: "center" },
+                { type: "text", text: "สถานะงาน", size: "xxs", color: "#aa7733", align: "center" }
+              ]
+            }
+          ]
+        },
+        { type: "separator", margin: "lg", color: "#eeeeee" },
+        {
+          type: "box", layout: "horizontal", margin: "lg",
+          contents: [
+            { type: "text", text: "ℹ️", size: "sm", flex: 0 },
+            {
+              type: "box", layout: "vertical", margin: "md", flex: 1,
+              contents: [
+                { type: "text", text: "กดเมนูด้านล่างเพื่อเริ่มใช้งาน", size: "sm", color: "#333333", wrap: true }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    footer: {
+      type: "box",
+      layout: "vertical",
+      paddingAll: "16px",
+      contents: [
+        {
+          type: "button",
+          action: { type: "message", label: "📊 ตรวจสอบคุณภาพอากาศ", text: "ตรวจสอบคุณภาพอากาศ" },
+          style: "primary",
+          color: "#0d2b5e",
+          height: "sm"
+        }
+      ]
+    }
   };
 
+  await fetch('https://api.line.me/v2/bot/message/reply', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${LINE_ACCESS_TOKEN}` },
+    body: JSON.stringify({
+      replyToken,
+      messages: [{ type: 'flex', altText: 'ยินดีต้อนรับสู่ศูนย์เฝ้าระวังมลพิษ เทศบาลเมืองอุบลราชธานี', contents: bubble }]
+    }),
+  });
+}
+
+// ─────────────────────────────────────────────
+// Flex: การ์ดรายงาน AQI
+// ─────────────────────────────────────────────
+async function sendFlexAQI(
+  replyToken: string,
+  aqi: number,
+  pm25Value: string,
+  pm10Value: string,
+  updatedAt: Date
+) {
+  type Recommendation = { icon: string; text: string };
   type LevelConfig = {
     label: string;
     emoji: string;
     headerColor: string;
     accentColor: string;
     bgColor: string;
+    iconBgColor: string;
     meterPct: number;
     situation: string;
+    situationIcon: string;
+    recHeader: string;
     recommendations: Recommendation[];
   };
 
   const getLevel = (aqi: number): LevelConfig => {
+
+    // ─── 🌿 ดีมาก (0–50) ─────────────────────────
     if (aqi <= 50) return {
       label: "คุณภาพอากาศดี",
-      emoji: "🟢",
+      emoji: "🌿",
       headerColor: "#1a7d3e",
       accentColor: "#15692f",
       bgColor: "#eafbf0",
+      iconBgColor: "#c8f0d8",
       meterPct: Math.round(aqi / 3),
+      situationIcon: "☀️",
       situation: "อากาศดีเยี่ยม เหมาะกับการทำกิจกรรมกลางแจ้งและท่องเที่ยว",
+      recHeader: "✅ คำแนะนำด้านสุขภาพ",
       recommendations: [
-        { icon: "🚴", text: "สามารถออกกำลังกายกลางแจ้งได้ตามปกติ" },
-        { icon: "🪟", text: "เปิดหน้าต่างรับอากาศบริสุทธิ์ได้เลย" },
-        { icon: "🌳", text: "เหมาะสำหรับกิจกรรมกลางแจ้งทุกประเภท" },
+        { icon: "🚴", text: "ทำกิจกรรมกลางแจ้ง ท่องเที่ยว หรือออกกำลังกายได้เต็มที่ตามปกติ" },
+        { icon: "🏠", text: "เปิดหน้าต่างให้อากาศบริสุทธิ์ถ่ายเทเข้าสู่ตัวอาคาร" },
+        { icon: "👨‍👩‍👧‍👦", text: "เด็ก ผู้สูงอายุ และผู้ป่วยสามารถใช้ชีวิตประจำวันได้ปกติ" },
+        { icon: "🧺", text: "เหมาะสำหรับการตากผ้าหรือทำความสะอาดบ้านเปิดรับลม" },
+        { icon: "💨", text: "ปิดเครื่องฟอกอากาศได้ เพื่อประหยัดไฟและพักเครื่อง" },
       ],
     };
 
+    // ─── 🌤️ ปานกลาง (51–100) ──────────────────────
     if (aqi <= 100) return {
       label: "คุณภาพอากาศปานกลาง",
-      emoji: "🟡",
+      emoji: "🌤️",
       headerColor: "#c27d00",
       accentColor: "#a36800",
       bgColor: "#fffbeb",
+      iconBgColor: "#ffe9a0",
       meterPct: Math.round(25 + (aqi - 50) / 2),
-      situation: "คุณภาพอากาศพอใช้ได้ สามารถทำกิจกรรมกลางแจ้งได้แต่ควรระวัง",
+      situationIcon: "🌤️",
+      situation: "คุณภาพอากาศพอใช้ได้ ทำกิจกรรมกลางแจ้งได้แต่ควรเริ่มระวัง",
+      recHeader: "⚠️ คำแนะนำด้านสุขภาพ",
       recommendations: [
-        { icon: "🚴", text: "ลดระยะเวลาออกกำลังกายกลางแจ้งในช่วงฝุ่นสูง" },
-        { icon: "😷", text: "กลุ่มที่อ่อนไหวควรสวมหน้ากากอนามัย", linkLabel: "หาหน้ากากอนามัย" },
-        { icon: "🪟", text: "สังเกตอาการผิดปกติของระบบทางเดินหายใจ" },
+        { icon: "🚶", text: "บุคคลทั่วไปทำกิจกรรมกลางแจ้งได้ตามปกติ ควรสังเกตอาการตนเอง" },
+        { icon: "👴", text: "กลุ่มเสี่ยง (เด็ก ผู้สูงอายุ ผู้ป่วย) ควรลดระยะเวลากิจกรรมกลางแจ้ง" },
+        { icon: "😷", text: "พกหน้ากากอนามัยติดตัว เผื่อเข้าพื้นที่มีฝุ่นสะสม" },
+        { icon: "🪟", text: "เปิดหน้าต่างได้ แต่ควรปิดทันทีหากรู้สึกระคายเคือง" },
+        { icon: "👁️", text: "หากมีอาการไอหรือระคายเคืองตา ควรหลีกเลี่ยงพื้นที่ฝุ่น" },
+        { icon: "💨", text: "เริ่มเปิดเครื่องฟอกอากาศระดับเบา หากอยู่ในห้องปิดนาน" },
       ],
     };
 
+    // ─── 🌫️ เริ่มมีผลกระทบ (101–150) ───────────────
     if (aqi <= 150) return {
       label: "เริ่มมีผลกระทบต่อสุขภาพ",
-      emoji: "🟠",
+      emoji: "🌫️",
       headerColor: "#c95f0a",
       accentColor: "#a34e08",
       bgColor: "#fff3ec",
+      iconBgColor: "#ffd4b5",
       meterPct: Math.round(50 + (aqi - 100)),
-      situation: "คุณภาพอากาศเริ่มแย่ลง มีฝุ่นละอองสะสมในบรรยากาศ",
+      situationIcon: "🌫️",
+      situation: "คุณภาพอากาศเริ่มแย่ลง มีฝุ่นละอองสะสมในบรรยากาศหนาแน่นขึ้น",
+      recHeader: "⚠️ คำแนะนำสำหรับกลุ่มเสี่ยง",
       recommendations: [
-        { icon: "🚴", text: "ลดการออกกำลังกายกลางแจ้ง" },
-        { icon: "🪟", text: "ปิดหน้าต่างเพื่อหลีกเลี่ยงอากาศภายนอกที่สกปรก", linkLabel: "รับเครื่องตรวจวัด" },
-        { icon: "😷", text: "กลุ่มที่อ่อนไหวควรสวมหน้ากากภายนอกบ้าน", linkLabel: "หาหน้ากากอนามัย" },
-        { icon: "🌬️", text: "เปิดเครื่องฟอกอากาศ", linkLabel: "รับเครื่องฟอกอากาศ" },
+        { icon: "🚫", text: "กลุ่มเสี่ยงและผู้มีโรคประจำตัว ควรงดกิจกรรมกลางแจ้งโดยเด็ดขาด" },
+        { icon: "⏳", text: "บุคคลทั่วไป ควรลดเวลาออกกำลังกายหรือทำงานหนักกลางแจ้ง" },
+        { icon: "😷", text: "สวมหน้ากาก N95 ทุกครั้งเมื่อมีความจำเป็นต้องออกนอกอาคาร" },
+        { icon: "🚪", text: "ปิดประตูหน้าต่างให้มิดชิด ป้องกันฝุ่นพัดเข้าสู่อาคาร" },
+        { icon: "💨", text: "เปิดเครื่องฟอกอากาศในโหมดกรองฝุ่น PM2.5" },
+        { icon: "💊", text: "ผู้ป่วยโรคหอบหืด ควรเตรียมยาพ่นประจำตัวไว้ใกล้มือเสมอ" },
       ],
     };
 
+    // ─── ☣️ มีผลกระทบ (151–200) ─────────────────────
     if (aqi <= 200) return {
       label: "มีผลกระทบต่อสุขภาพ",
-      emoji: "🔴",
+      emoji: "☣️",
       headerColor: "#b91c1c",
       accentColor: "#991818",
       bgColor: "#fff0f0",
+      iconBgColor: "#ffc5c5",
       meterPct: Math.round(67 + (aqi - 150) / 1.5),
-      situation: "คุณภาพอากาศแย่มาก มีฝุ่นละอองหนาแน่น",
+      situationIcon: "🔴",
+      situation: "คุณภาพอากาศแย่มาก มีฝุ่นละอองหนาแน่น เป็นอันตรายต่อทุกคน",
+      recHeader: "🚨 คำแนะนำเร่งด่วน",
       recommendations: [
-        { icon: "🚫", text: "หลีกเลี่ยงกิจกรรมกลางแจ้งทุกชนิด" },
-        { icon: "🪟", text: "ปิดประตูหน้าต่างให้มิดชิด", linkLabel: "รับเครื่องตรวจวัด" },
-        { icon: "😷", text: "สวมหน้ากาก N95 เมื่อต้องออกนอกอาคาร", linkLabel: "หาหน้ากาก N95" },
-        { icon: "🌬️", text: "เปิดเครื่องฟอกอากาศตลอดเวลา", linkLabel: "รับเครื่องฟอกอากาศ" },
+        { icon: "❌", text: "หลีกเลี่ยงการออกกำลังกายและกิจกรรมกลางแจ้งทุกชนิด" },
+        { icon: "😷", text: "สวมหน้ากาก N95 ที่ได้มาตรฐานทุกครั้งที่ออกนอกบ้าน" },
+        { icon: "🔒", text: "ปิดประตูหน้าต่างให้สนิท เปิดเครื่องฟอกอากาศตลอดเวลา" },
+        { icon: "🔥", text: "งดจุดธูป เผาขยะ หรือกิจกรรมที่ก่อให้เกิดควันเพิ่ม" },
+        { icon: "🏥", text: "ดูแลเด็กและผู้สูงอายุอย่างใกล้ชิด หากมีอาการให้รีบพบแพทย์" },
+        { icon: "💧", text: "ดื่มน้ำสะอาดให้มากขึ้น เพื่อช่วยร่างกายขับสารพิษ" },
+        { icon: "💨", text: "เปิดเครื่องฟอกอากาศระดับสูง (Turbo) และตรวจสอบไส้กรอง" },
       ],
     };
 
+    // ─── ☠️ อันตรายมาก (201+) ────────────────────────
     return {
       label: "อันตรายต่อสุขภาพอย่างรุนแรง",
-      emoji: "🟣",
+      emoji: "☠️",
       headerColor: "#5b21b6",
       accentColor: "#4c1d95",
       bgColor: "#f5f0ff",
+      iconBgColor: "#dcc8ff",
       meterPct: 100,
-      situation: "คุณภาพอากาศเป็นอันตรายสูงมาก",
+      situationIcon: "🟣",
+      situation: "คุณภาพอากาศเป็นอันตรายสูงมาก วิกฤตฝุ่นละอองสะสมขั้นรุนแรง",
+      recHeader: "🚨 คำแนะนำฉุกเฉิน",
       recommendations: [
-        { icon: "🚫", text: "งดกิจกรรมกลางแจ้งเด็ดขาด" },
-        { icon: "🏠", text: "อยู่ในอาคาร ปิดประตูหน้าต่างให้มิดชิดตลอดเวลา" },
-        { icon: "😷", text: "สวมหน้ากาก N95 ตลอดเวลาแม้อยู่ในบ้าน", linkLabel: "หาหน้ากาก N95" },
-        { icon: "🌬️", text: "เปิดเครื่องฟอกอากาศและตรวจสอบ AQI ทุกชั่วโมง", linkLabel: "รับเครื่องฟอกอากาศ" },
+        { icon: "🚨", text: "งดออกนอกอาคารเด็ดขาด ยกเว้นเหตุฉุกเฉินเร่งด่วนเท่านั้น" },
+        { icon: "😷", text: "สวมหน้ากาก N95 ตลอดเวลา แม้อยู่ภายในบ้านที่ไม่มีเครื่องฟอก" },
+        { icon: "🛡️", text: "ซีลขอบประตูหน้าต่าง เปิดเครื่องฟอกอากาศระดับสูงสุด" },
+        { icon: "🚑", text: "หากมีอาการวิงเวียน แน่นหน้าอก หายใจไม่ออก ให้รีบไปพบแพทย์ทันที" },
+        { icon: "🚗", text: "งดใช้รถยนต์เครื่องดีเซลเก่าหากไม่จำเป็น เพื่อลดมลพิษทับซ้อน" },
+        { icon: "📱", text: "ติดตามประกาศจากภาครัฐและสถานการณ์อากาศอย่างใกล้ชิดทุกชั่วโมง" },
+        { icon: "🔔", text: "แจ้งเตือนเพื่อนบ้านและผู้สูงอายุรอบข้างให้รับทราบสถานการณ์" },
+        { icon: "💨", text: "เปิดเครื่องฟอกอากาศกำลังสูงสุดตลอดเวลา และหลีกเลี่ยงการเปิด-ปิดประตูบ่อยๆ"},
       ],
     };
   };
 
   const lv = getLevel(aqi);
-  const now = new Date();
-  const timeStr = now.toLocaleTimeString('th-TH', { hour: '2-digit', minute: '2-digit' });
-  const dateStr = now.toLocaleDateString('th-TH', { day: 'numeric', month: 'short', year: '2-digit' });
 
-  // Build recommendation rows
+  const timeStr = updatedAt.toLocaleTimeString('th-TH', {
+    timeZone: 'Asia/Bangkok', hour: '2-digit', minute: '2-digit'
+  });
+  const dateStr = updatedAt.toLocaleDateString('th-TH', {
+    timeZone: 'Asia/Bangkok', day: 'numeric', month: 'short', year: '2-digit'
+  });
+
+  // แถวคำแนะนำ
   const recRows = lv.recommendations.map((rec) => ({
     type: "box",
     layout: "horizontal",
@@ -237,43 +421,22 @@ async function sendFlexAQI(replyToken: string, aqi: number) {
       {
         type: "box",
         layout: "vertical",
-        width: "44px",
-        height: "44px",
+        width: "40px",
+        height: "40px",
         cornerRadius: "10px",
-        backgroundColor: lv.bgColor,
+        backgroundColor: lv.iconBgColor,
         justifyContent: "center",
         alignItems: "center",
-        contents: [
-          {
-            type: "text",
-            text: rec.icon,
-            size: "lg",
-            align: "center",
-          },
-        ],
+        contents: [{ type: "text", text: rec.icon, size: "lg", align: "center" }],
       },
       {
         type: "box",
         layout: "vertical",
         margin: "md",
         flex: 1,
+        justifyContent: "center",
         contents: [
-          {
-            type: "text",
-            text: rec.text,
-            size: "sm",
-            color: "#333333",
-            wrap: true,
-          },
-          ...(rec.linkLabel
-            ? [{
-                type: "text",
-                text: rec.linkLabel,
-                size: "xxs",
-                color: lv.accentColor,
-                margin: "xs",
-              }]
-            : []),
+          { type: "text", text: rec.text, size: "sm", color: "#333333", wrap: true },
         ],
       },
     ],
@@ -283,7 +446,7 @@ async function sendFlexAQI(replyToken: string, aqi: number) {
     type: "bubble",
     size: "mega",
 
-    // ── HEADER ──────────────────────────────────────────────
+    // ── HEADER ──────────────────────────────────────
     header: {
       type: "box",
       layout: "vertical",
@@ -294,111 +457,119 @@ async function sendFlexAQI(replyToken: string, aqi: number) {
           type: "box",
           layout: "horizontal",
           contents: [
-            { type: "text", text: "สถานีตรวจวัด · จังหวัดอุบลราชธานี", size: "xxs", color: "#dddddd", flex: 1 },
+            { type: "text", text: "📡  สถานีตรวจวัด · จ.อุบลราชธานี", size: "xxs", color: "#dddddd", flex: 1 },
             { type: "text", text: `⏰ ${timeStr} น.`, size: "xxs", color: "#dddddd", align: "end" },
           ],
         },
         { type: "text", text: String(aqi), size: "5xl", weight: "bold", color: "#ffffff", margin: "sm" },
-        { type: "text", text: "ดัชนีคุณภาพอากาศ (AQI)", size: "xxs", color: "#dddddd", margin: "none" },
+
+        // กล่อง AQI / PM2.5 / PM10
         {
           type: "box",
           layout: "horizontal",
           margin: "md",
+          spacing: "sm",
           contents: [
             {
-              type: "box",
-              layout: "vertical",
-              contents: [{ type: "text", text: `${lv.emoji}  ${lv.label}`, size: "sm", weight: "bold", color: "#ffffff" }],
-              backgroundColor: "#FFFFFF33",
+              type: "box", layout: "vertical", backgroundColor: "#FFFFFF2A",
+              cornerRadius: "8px", paddingAll: "8px", alignItems: "center",
+              contents: [
+                { type: "text", text: "US AQI", size: "xxs", color: "#dddddd" },
+                { type: "text", text: String(aqi), size: "sm", weight: "bold", color: "#ffffff" }
+              ]
+            },
+            {
+              type: "box", layout: "vertical", backgroundColor: "#FFFFFF2A",
+              cornerRadius: "8px", paddingAll: "8px", alignItems: "center",
+              contents: [
+                { type: "text", text: "PM2.5", size: "xxs", color: "#dddddd" },
+                { type: "text", text: `${pm25Value} µg`, size: "sm", weight: "bold", color: "#ffffff" }
+              ]
+            },
+            {
+              type: "box", layout: "vertical", backgroundColor: "#FFFFFF2A",
+              cornerRadius: "8px", paddingAll: "8px", alignItems: "center",
+              contents: [
+                { type: "text", text: "PM10", size: "xxs", color: "#dddddd" },
+                { type: "text", text: `${pm10Value} µg`, size: "sm", weight: "bold", color: "#ffffff" }
+              ]
+            }
+          ]
+        },
+
+        // Badge ระดับ
+        {
+          type: "box",
+          layout: "horizontal",
+          margin: "lg",
+          contents: [
+            {
+              type: "box", layout: "vertical", backgroundColor: "#FFFFFF2A",
               cornerRadius: "50px",
               paddingStart: "14px", paddingEnd: "14px", paddingTop: "5px", paddingBottom: "5px",
+              contents: [
+                { type: "text", text: `${lv.emoji}  ${lv.label}`, size: "sm", weight: "bold", color: "#ffffff" }
+              ],
             },
             { type: "filler" },
           ],
         },
-        // Progress bar
+
+        // Meter bar
         {
           type: "box",
           layout: "vertical",
           margin: "md",
           contents: [
             {
-              type: "box",
-              layout: "vertical",
+              type: "box", layout: "vertical",
               contents: [{ type: "filler" }],
-              backgroundColor: "#FFFFFF33",
-              height: "5px",
-              cornerRadius: "5px",
+              backgroundColor: "#FFFFFF33", height: "6px", cornerRadius: "6px"
             },
             {
-              type: "box",
-              layout: "vertical",
-              position: "absolute",
+              type: "box", layout: "vertical", position: "absolute",
               contents: [{ type: "filler" }],
-              backgroundColor: "#FFFFFFd9",
-              height: "5px",
-              cornerRadius: "5px",
-              width: `${Math.min(lv.meterPct, 100)}%`,
+              backgroundColor: "#FFFFFFd9", height: "6px", cornerRadius: "6px",
+              width: `${Math.min(lv.meterPct, 100)}%`
             },
-          ],
-        },
-        {
-          type: "box",
-          layout: "horizontal",
-          margin: "xs",
-          contents: [
-            { type: "text", text: "ดีมาก",   size: "xxs", color: "#dddddd", flex: 1 },
-            { type: "text", text: "ปานกลาง", size: "xxs", color: "#dddddd", flex: 1, align: "center" },
-            { type: "text", text: "อันตราย", size: "xxs", color: "#dddddd", flex: 1, align: "end" },
           ],
         },
       ],
     },
 
-    // ── BODY ────────────────────────────────────────────────
+    // ── BODY ────────────────────────────────────────
     body: {
       type: "box",
       layout: "vertical",
       paddingAll: "18px",
       spacing: "none",
       contents: [
-        // PM2.5 info box
+
+        // กล่องความรู้ PM2.5
         {
-          type: "box",
-          layout: "horizontal",
-          backgroundColor: "#f6f8fc",
-          cornerRadius: "10px",
-          paddingAll: "14px",
-          spacing: "none",
+          type: "box", layout: "horizontal", backgroundColor: "#f6f8fc",
+          cornerRadius: "12px", paddingAll: "14px", spacing: "none",
           contents: [
             { type: "text", text: "🔬", size: "xl", flex: 0, margin: "none" },
             {
-              type: "box",
-              layout: "vertical",
-              margin: "md",
-              flex: 1,
+              type: "box", layout: "vertical", margin: "md", flex: 1,
               contents: [
-                { type: "text", text: "ฝุ่น PM 2.5 คืออะไร?", weight: "bold", size: "sm", color: "#0d2b5e" },
-                { type: "text", text: "ฝุ่นละอองขนาดไม่เกิน 2.5 ไมครอน เล็กกว่าเส้นผม 20 เท่า สามารถผ่านหน้ากากอนามัยธรรมดาและเข้าสู่ปอดได้โดยตรง", size: "xxs", color: "#555555", wrap: true, margin: "xs" },
+                { type: "text", text: "ฝุ่น PM2.5 คืออะไร?", weight: "bold", size: "sm", color: "#0d2b5e" },
+                { type: "text", text: "ฝุ่นขนาดเล็กกว่าเส้นผม 20 เท่า สามารถผ่านหน้ากากธรรมดาและเข้าสู่ปอดได้โดยตรง", size: "xxs", color: "#555555", wrap: true, margin: "xs" },
               ],
             },
           ],
         },
 
-        { type: "separator", margin: "lg", color: "#f0f0f0" },
+        { type: "separator", margin: "lg", color: "#eeeeee" },
 
-        // Situation
+        // กล่องสถานการณ์วันนี้
         {
-          type: "box",
-          layout: "horizontal",
-          margin: "lg",
+          type: "box", layout: "horizontal", margin: "lg",
           contents: [
-            { type: "text", text: "💡", size: "lg", flex: 0 },
+            { type: "text", text: lv.situationIcon, size: "lg", flex: 0 },
             {
-              type: "box",
-              layout: "vertical",
-              margin: "md",
-              flex: 1,
+              type: "box", layout: "vertical", margin: "md", flex: 1,
               contents: [
                 { type: "text", text: "สถานการณ์วันนี้", weight: "bold", size: "sm", color: "#222222" },
                 { type: "text", text: lv.situation, size: "xxs", color: "#555555", wrap: true, margin: "xs" },
@@ -407,31 +578,25 @@ async function sendFlexAQI(replyToken: string, aqi: number) {
           ],
         },
 
-        { type: "separator", margin: "lg", color: "#f0f0f0" },
+        { type: "separator", margin: "lg", color: "#eeeeee" },
 
-        // ── คำแนะนำด้านสุขภาพ ──
+        // กล่องคำแนะนำ
         {
           type: "box",
           layout: "vertical",
           margin: "lg",
           backgroundColor: lv.bgColor,
-          cornerRadius: "12px",
+          cornerRadius: "14px",
           paddingAll: "16px",
           contents: [
-            {
-              type: "text",
-              text: "คำแนะนำด้านสุขภาพ",
-              weight: "bold",
-              size: "sm",
-              color: "#222222",
-            },
+            { type: "text", text: lv.recHeader, weight: "bold", size: "sm", color: "#222222" },
             ...recRows,
           ],
         },
       ],
     },
 
-    // ── FOOTER ──────────────────────────────────────────────
+    // ── FOOTER ──────────────────────────────────────
     footer: {
       type: "box",
       layout: "horizontal",
@@ -446,98 +611,115 @@ async function sendFlexAQI(replyToken: string, aqi: number) {
 
   await fetch('https://api.line.me/v2/bot/message/reply', {
     method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      'Authorization': `Bearer ${LINE_ACCESS_TOKEN}`,
-    },
+    headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${LINE_ACCESS_TOKEN}` },
     body: JSON.stringify({
       replyToken,
-      messages: [{ type: 'flex', altText: `ค่าฝุ่น PM2.5 วันนี้: AQI ${aqi} — ${lv.label}`, contents: bubble }],
+      messages: [{
+        type: 'flex',
+        altText: `ค่าฝุ่น PM2.5 วันนี้: AQI ${aqi} — ${lv.label}`,
+        contents: bubble
+      }]
     }),
   });
 }
 
 // ─────────────────────────────────────────────
-// Flex: การ์ด Carousel ติดตามสถานะแจ้งเหตุ
+// Flex: Carousel ติดตามสถานะแจ้งเหตุ
 // ─────────────────────────────────────────────
 async function sendFlexStatus(replyToken: string, reports: any[]) {
-  const STATUS: Record<string, { text: string; emoji: string; color: string; bgColor: string }> = {
-    pending:    { text: "รอเจ้าหน้าที่รับเรื่อง",  emoji: "⏳", color: "#666666",    bgColor: "#f5f5f5" },
-    processing: { text: "กำลังดำเนินการ",          emoji: "🏗️", color: "#0056b3", bgColor: "#e6f2ff" },
-    completed:  { text: "ดำเนินการเสร็จสิ้น",       emoji: "✅", color: "#10893e", bgColor: "#eaffea" },
-    rejected:   { text: "ปฏิเสธการแจ้งเหตุ",        emoji: "❌", color: "#b91c1c", bgColor: "#ffe6e6" },
+  const STATUS: Record<string, { text: string; emoji: string; icon: string; color: string; bgColor: string; badgeColor: string }> = {
+    pending:    { text: "รอเจ้าหน้าที่รับเรื่อง",  emoji: "⏳", icon: "🕐", color: "#666666", bgColor: "#f5f5f5", badgeColor: "#dddddd" },
+    processing: { text: "กำลังดำเนินการ",          emoji: "🔧", icon: "🏗️", color: "#0056b3", bgColor: "#e6f2ff", badgeColor: "#b3d4f5" },
+    completed:  { text: "ดำเนินการเสร็จสิ้น",       emoji: "✅", icon: "🎉", color: "#10893e", bgColor: "#eaffea", badgeColor: "#a3e8b8" },
+    rejected:   { text: "ปฏิเสธการแจ้งเหตุ",        emoji: "❌", icon: "📋", color: "#b91c1c", bgColor: "#ffe6e6", badgeColor: "#f5b3b3" },
   };
 
   const bubbles = reports.map((report) => {
-    const st = STATUS[report.status] ?? { text: report.status, emoji: "📋", color: "#333333", bgColor: "#eeeeee" };
-    const d  = new Date(report.createdAt);
+    const st = STATUS[report.status] ?? { text: report.status, emoji: "📋", icon: "📄", color: "#333333", bgColor: "#eeeeee", badgeColor: "#cccccc" };
+    const d = new Date(report.createdAt);
     const dateStr = `${d.getDate()}/${d.getMonth() + 1}/${d.getFullYear() + 543}`;
+    const timeStr = d.toLocaleTimeString('th-TH', { timeZone: 'Asia/Bangkok', hour: '2-digit', minute: '2-digit' });
 
     return {
       type: "bubble",
       size: "mega",
 
-      // ── HEADER ────────────────────────────────────────────
+      // ── HEADER ──────────────────────────────────
       header: {
         type: "box",
         layout: "vertical",
         backgroundColor: "#0d2b5e",
         paddingAll: "20px",
         contents: [
-          { type: "text", text: "📍  ติดตามสถานะการแจ้งเหตุ", size: "xxs", color: "#cccccc", weight: "bold" },
-          { type: "text", text: report.type, size: "xl", weight: "bold", color: "#ffffff", margin: "sm", wrap: true },
-          { type: "text", text: `แจ้งเมื่อ ${dateStr}`, size: "xxs", color: "#aaaaaa", margin: "xs" },
+          {
+            type: "box",
+            layout: "horizontal",
+            contents: [
+              {
+                type: "box", layout: "vertical",
+                backgroundColor: "#FFFFFF1A", cornerRadius: "50px",
+                paddingStart: "10px", paddingEnd: "10px", paddingTop: "4px", paddingBottom: "4px",
+                contents: [{ type: "text", text: "📋  ติดตามสถานะการแจ้งเหตุ", size: "xxs", color: "#aabbdd" }]
+              },
+              { type: "filler" }
+            ]
+          },
+          { type: "text", text: "📍", size: "xl", margin: "md" },
+          { type: "text", text: report.type, size: "lg", weight: "bold", color: "#ffffff", margin: "sm", wrap: true },
+          {
+            type: "box", layout: "horizontal", margin: "sm",
+            contents: [
+              { type: "text", text: `🕐 แจ้งเมื่อ ${dateStr}`, size: "xxs", color: "#99aacc", flex: 1 },
+              { type: "text", text: timeStr + " น.", size: "xxs", color: "#99aacc", align: "end" },
+            ]
+          }
         ],
       },
 
-      // ── BODY ──────────────────────────────────────────────
+      // ── BODY ────────────────────────────────────
       body: {
         type: "box",
         layout: "vertical",
         paddingAll: "18px",
         contents: [
+
+          // สถานะปัจจุบัน
           {
-            type: "box",
-            layout: "vertical",
+            type: "box", layout: "vertical",
             contents: [
               { type: "text", text: "สถานะปัจจุบัน", size: "xxs", weight: "bold", color: "#aaaaaa" },
               {
-                type: "box",
-                layout: "horizontal",
-                margin: "sm",
+                type: "box", layout: "horizontal", margin: "sm",
                 contents: [
                   {
-                    type: "box",
-                    layout: "vertical",
-                    backgroundColor: st.bgColor,
-                    cornerRadius: "50px",
-                    paddingStart: "14px", paddingEnd: "14px", paddingTop: "6px", paddingBottom: "6px",
-                    contents: [{ type: "text", text: `${st.emoji}  ${st.text}`, size: "sm", weight: "bold", color: st.color }],
+                    type: "box", layout: "horizontal",
+                    backgroundColor: st.bgColor, cornerRadius: "50px",
+                    paddingStart: "12px", paddingEnd: "14px", paddingTop: "6px", paddingBottom: "6px",
+                    spacing: "sm",
+                    contents: [
+                      { type: "text", text: st.emoji, size: "sm" },
+                      { type: "text", text: st.text, size: "sm", weight: "bold", color: st.color }
+                    ],
                   },
                   { type: "filler" },
                 ],
               },
             ],
           },
+
           { type: "separator", margin: "lg", color: "#f0f0f0" },
+
+          // รายละเอียด
           {
-            type: "box",
-            layout: "vertical",
-            margin: "lg",
-            spacing: "sm",
+            type: "box", layout: "vertical", margin: "lg", spacing: "md",
             contents: [
-              { type: "text", text: "รายละเอียด", size: "xxs", weight: "bold", color: "#aaaaaa" },
+              { type: "text", text: "รายละเอียดการแจ้งเหตุ", size: "xxs", weight: "bold", color: "#aaaaaa" },
               {
-                type: "box",
-                layout: "horizontal",
-                margin: "sm",
+                type: "box", layout: "horizontal", margin: "sm",
                 contents: [
                   { type: "text", text: "📍", size: "sm", flex: 0 },
                   {
-                    type: "box",
-                    layout: "vertical",
-                    margin: "md",
-                    flex: 1,
+                    type: "box", layout: "vertical", margin: "md", flex: 1,
                     contents: [
                       { type: "text", text: "สถานที่", size: "xxs", color: "#aaaaaa" },
                       { type: "text", text: report.locationDetails || "ไม่ระบุ", size: "sm", color: "#333333", wrap: true },
@@ -546,15 +728,11 @@ async function sendFlexStatus(replyToken: string, reports: any[]) {
                 ],
               },
               {
-                type: "box",
-                layout: "horizontal",
+                type: "box", layout: "horizontal",
                 contents: [
                   { type: "text", text: "📝", size: "sm", flex: 0 },
                   {
-                    type: "box",
-                    layout: "vertical",
-                    margin: "md",
-                    flex: 1,
+                    type: "box", layout: "vertical", margin: "md", flex: 1,
                     contents: [
                       { type: "text", text: "รายละเอียด", size: "xxs", color: "#aaaaaa" },
                       { type: "text", text: report.description || "—", size: "sm", color: "#333333", wrap: true },
@@ -564,36 +742,45 @@ async function sendFlexStatus(replyToken: string, reports: any[]) {
               },
             ],
           },
+
+          // ข้อความจากเจ้าหน้าที่ (แสดงเฉพาะเมื่อมี)
           ...(report.updateNote
-            ? [
-                {
-                  type: "box",
-                  layout: "vertical",
-                  margin: "lg",
-                  backgroundColor: "#fffbeb",
-                  cornerRadius: "10px",
-                  paddingAll: "14px",
-                  contents: [
-                    { type: "text", text: "📢  ข้อความจากเจ้าหน้าที่", size: "xxs", weight: "bold", color: "#92400e" },
-                    { type: "text", text: report.updateNote, size: "sm", color: "#555555", wrap: true, margin: "sm" },
-                  ],
-                },
-              ]
+            ? [{
+                type: "box", layout: "vertical", margin: "lg",
+                backgroundColor: "#fffbeb", cornerRadius: "12px", paddingAll: "14px",
+                contents: [
+                  {
+                    type: "box", layout: "horizontal", spacing: "sm",
+                    contents: [
+                      { type: "text", text: "📢", size: "sm", flex: 0 },
+                      { type: "text", text: "ข้อความจากเจ้าหน้าที่", size: "xs", weight: "bold", color: "#92400e" }
+                    ]
+                  },
+                  { type: "text", text: report.updateNote, size: "sm", color: "#555555", wrap: true, margin: "sm" },
+                ],
+              }]
             : []),
         ],
       },
 
-      // ── FOOTER ────────────────────────────────────────────
+      // ── FOOTER ──────────────────────────────────
       footer: {
         type: "box",
         layout: "vertical",
         paddingAll: "14px",
+        spacing: "sm",
         contents: [
           {
             type: "button",
-            action: { type: "message", label: "แจ้งเรื่องใหม่", text: "แจ้งปัญหา" },
+            action: { type: "message", label: "📍 แจ้งเรื่องใหม่", text: "แจ้งปัญหา" },
             style: "primary",
             color: "#0d2b5e",
+            height: "sm",
+          },
+          {
+            type: "button",
+            action: { type: "message", label: "🔍 ดูสถานะทั้งหมด", text: "เช็คสถานะงาน" },
+            style: "secondary",
             height: "sm",
           },
         ],
@@ -603,19 +790,14 @@ async function sendFlexStatus(replyToken: string, reports: any[]) {
 
   await fetch('https://api.line.me/v2/bot/message/reply', {
     method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      'Authorization': `Bearer ${LINE_ACCESS_TOKEN}`,
-    },
+    headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${LINE_ACCESS_TOKEN}` },
     body: JSON.stringify({
       replyToken,
-      messages: [
-        {
-          type: 'flex',
-          altText: `ประวัติการแจ้งเหตุของคุณ (${reports.length} รายการ)`,
-          contents: { type: "carousel", contents: bubbles },
-        },
-      ],
+      messages: [{
+        type: 'flex',
+        altText: `ประวัติการแจ้งเหตุของคุณ (${reports.length} รายการ)`,
+        contents: { type: "carousel", contents: bubbles },
+      }],
     }),
   });
 }

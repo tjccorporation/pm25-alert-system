@@ -3,72 +3,37 @@ import { prisma } from '../../../lib/prisma';
 
 export async function GET() {
   try {
-    // 1. ดึงข้อมูลทั้งหมด
     const logs = await prisma.pm25Log.findMany({
-      orderBy: { recordedAt: 'asc' }
+      where: { stationId: "ubon_air4thai", isSummary: false },
+      orderBy: { recordedAt: 'desc' },
+      take: 24,
     });
 
+    // ถ้าไม่มีข้อมูลเลย ให้ส่ง success: true แต่ data ว่าง เพื่อไม่ให้หน้าเว็บขึ้น Error Invalid
     if (!logs || logs.length === 0) {
-      return NextResponse.json({ success: true, data: { daily: [], monthly: [], yearly: [] } });
+      return NextResponse.json({ 
+        success: true, 
+        data: { daily: [], monthly: [], yearly: [] } 
+      });
     }
 
-    const thaiMonths = ["ม.ค.", "ก.พ.", "มี.ค.", "เม.ย.", "พ.ค.", "มิ.ย.", "ก.ค.", "ส.ค.", "ก.ย.", "ต.ค.", "พ.ย.", "ธ.ค."];
+    const formattedData = logs.map(log => ({
+      recordedAt: log.recordedAt,
+      aqiValue: log.aqiValue || 0, // ป้องกันค่า null
+      pm25Value: log.pm25Value || 0,
+      pm10Value: log.pm10Value || 0
+    })).reverse();
 
-    // --- 📊 ข้อมูลรายชั่วโมง (24 จุดล่าสุด) ---
-    const recentLogs = await prisma.pm25Log.findMany({
-      take: 24,
-      orderBy: { recordedAt: 'desc' },
+    return NextResponse.json({
+      success: true,
+      data: {
+        daily: formattedData,
+        monthly: formattedData,
+        yearly: formattedData,
+      }
     });
-
-    const daily = recentLogs.reverse().map((log: any) => ({
-      // ✅ บังคับการแสดงผลเวลาเป็น Asia/Bangkok
-      label: new Date(log.recordedAt).toLocaleTimeString('th-TH', { 
-        hour: '2-digit', 
-        minute: '2-digit',
-        timeZone: 'Asia/Bangkok' 
-      }),
-      aqi: log.aqiValue,
-    }));
-
-    // ฟังก์ชันช่วยจัดกลุ่ม (Grouping)
-    const groupBy = (array: any[], keyFn: any) => {
-      return array.reduce((result, item) => {
-        const key = keyFn(item);
-        if (!result[key]) result[key] = [];
-        result[key].push(item);
-        return result;
-      }, {});
-    };
-
-    // --- 📊 ข้อมูลรายเดือน (เฉลี่ยรายวัน) ---
-    const monthlyGroup = groupBy(logs, (log: any) => {
-      // ✅ จัดกลุ่มตามวันที่ในเวลาไทย
-      const d = new Date(new Date(log.recordedAt).toLocaleString("en-US", { timeZone: "Asia/Bangkok" }));
-      return `${d.getDate()} ${thaiMonths[d.getMonth()]}`;
-    });
-
-    let monthly = Object.keys(monthlyGroup).map(key => {
-      const items = monthlyGroup[key];
-      const avgAqi = items.reduce((sum: number, item: any) => sum + item.aqiValue, 0) / items.length;
-      return { label: key, aqi: Math.round(avgAqi), dateObj: items[0].recordedAt };
-    }).slice(-30);
-
-    // --- 📊 ข้อมูลรายปี (เฉลี่ยรายเดือน) ---
-    const yearlyGroup = groupBy(logs, (log: any) => {
-      // ✅ จัดกลุ่มตามเดือนในเวลาไทย
-      const d = new Date(new Date(log.recordedAt).toLocaleString("en-US", { timeZone: "Asia/Bangkok" }));
-      return `${thaiMonths[d.getMonth()]} ${d.getFullYear() + 543}`;
-    });
-
-    const yearly = Object.keys(yearlyGroup).map(key => {
-      const items = yearlyGroup[key];
-      const avgAqi = items.reduce((sum: number, item: any) => sum + item.aqiValue, 0) / items.length;
-      return { label: key.split(' ')[0], aqi: Math.round(avgAqi) };
-    });
-
-    return NextResponse.json({ success: true, data: { daily, monthly, yearly } });
-
   } catch (error: any) {
+    console.error("Stats Error:", error);
     return NextResponse.json({ success: false, error: error.message }, { status: 500 });
   }
 }
